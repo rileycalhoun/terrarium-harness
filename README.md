@@ -49,3 +49,15 @@ blood build
 
 Run it locally with `PORT=8080 TERRARIUM_INVITE=<code> ./harness` after a
 build. Nothing here deploys anywhere yet.
+
+## Working in this repo
+
+All changes land through pull requests; `main` is protected and merges
+come only through PRs. CI (`.github/workflows/ci.yml`) runs the full
+verification above on every PR. One gap is known and deliberate: the
+pinned Blood toolchain is not yet published anywhere CI may fetch it
+from under the project's vetting rule, so on a stock GitHub-hosted
+runner CI stops at the toolchain step with a clear error. On any runner
+carrying the managed toolchain, the same workflow runs the whole suite.
+Until the toolchain is publishable, the local gate is the verification
+of record and PRs state its results.

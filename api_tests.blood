@@ -334,7 +334,7 @@ test "password change revokes every token" {
         let token2 = login.body.split("\"device_token\":\"")[1].split("\"")[0].clone()
         assert change_password(mut core, acct, "pw-new", T0)?
         assert (call(mut core, "GET", "/agents", "", token1.clone(), "")?).status == 401
-        assert (call(mut core, "GET", "/agents", "", token2.clone(), "")?).status == 401
+        assert (call(mut core, "GET", "/agents", "", token2, "")?).status == 401
         assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-old\"}", "", "")?).status == 401
         assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-new\"}", "", "")?).status == 200
     }

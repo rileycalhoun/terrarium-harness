@@ -267,6 +267,7 @@ pub fn gw_delivered(db: Db, sender_id: str, message_id: str) -> bool {
 /// The outcome of a sender-initiated plain cancel (section 12, decided
 /// item 10): a real cancel while the task is submitted; once working, a
 /// request the receiving agent may act on, never a forced stop.
+@derive(Copy)
 pub enum GwCancel {
     Canceled
     Requested

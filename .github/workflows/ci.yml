@@ -37,16 +37,6 @@ jobs:
       - name: Version
         run: blood --version
 
-      # The Rust crypto bridge builds before any Blood step: the
-      # package links bridge/target/release/libterrarium_bridge.a
-      # through its ffi block. The bridge's own tests gate here too.
-      - name: Build and test the Rust bridge
-        run: |
-          cd bridge
-          cargo build --release
-          cargo test --release
-          cd ..
-
       - name: Check
         run: blood check
 

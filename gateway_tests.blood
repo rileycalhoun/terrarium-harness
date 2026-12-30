@@ -1,0 +1,368 @@
+namespace harness
+
+// Gateway tests (sections 12, 17, 22, 23): the ordered per-context log,
+// dedupe, atomic start, supersede, delivery positions, connections.
+
+const GT0: str = "2026-12-30T10:00:00Z"
+
+priv fn gmk_account(mut core: Core, name: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id(mut core.db)?
+    core.db.accounts.push(Account { id: id.clone(), username: name.clone(), password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: GT0 })
+    id
+}
+
+priv fn gpump_n(mut core: Core, n: u64) needs { std.sys.Random } fails { std.os.Errno } {
+    for _ in 0..n { pump(mut core, GT0)? }
+}
+
+priv fn gtask(core: Core, task_id: str) -> GwTask {
+    for t in core.db.gw_tasks { if t.task_id == task_id { return t.clone() } }
+    core.db.gw_tasks[0].clone()
+}
+
+priv fn gsession(core: Core, agent_id: str) -> str {
+    let .Some(si) = session_by_agent_idx(core.db, agent_id) else { return "" }
+    core.db.sessions[si].id.clone()
+}
+
+priv fn gconnect(mut core: Core, from_agent: str, to_agent: str) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    let req = conn_request(mut core, from_agent, to_agent, .None, GT0)?
+    let .Some(rid) = req else { return false }
+    conn_accept(mut core, rid, GT0)?
+}
+
+test "same-account task flow: send, deliver, run, result" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, _) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        let out = gw_send(mut core, tok1, a1.clone(), a2.clone(), .None, "m1", "do the thing", .None, GT0)?
+        let .Accepted { context_id, task_id, seq } = out else { assert false }
+        assert seq == 1
+        assert core.db.gw_log.len() == 1
+        assert !gw_delivered(core.db, a1.clone(), "m1")
+        core.model.push(CallPlan.ok([.Delta("all done")]))
+        gpump_n(mut core, 6)?
+        assert gw_delivered(core.db, a1.clone(), "m1")
+        let task = gtask(core, task_id.clone())
+        assert task.state == "completed"
+        assert (task.result ?? "") == "all done"
+        // The brief landed in the receiver's session, the result in the
+        // sender's.
+        let s2 = gsession(core, a2.clone())
+        let s1 = gsession(core, a1.clone())
+        let brief_seen = false
+        let result_seen = false
+        for m in core.db.messages {
+            if m.session_id == s2 && m.kind == "agent_task" && m.body == "do the thing" { brief_seen = true }
+            if m.session_id == s1 && m.id == "result-$task_id" && m.body == "all done" { result_seen = true }
+        }
+        assert brief_seen && result_seen
+        let _ = context_id
+    }
+}
+
+test "gateway authentication and scoping come first" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, _) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        let bad = gw_send(mut core, "not-the-token", a1.clone(), a2.clone(), .None, "m1", "x", .None, GT0)?
+        assert bad is .Rejected { reason: "authentication" }
+        // A token for a different agent does not authenticate as this one.
+        let (_, tok3) = hire_agent(mut core, acct.clone(), "three", "helper", GT0)?
+        let wrong = gw_send(mut core, tok3, a1.clone(), a2.clone(), .None, "m1", "x", .None, GT0)?
+        assert wrong is .Rejected { reason: "authentication" }
+        // Both rejections are in the audit log; nothing reached the log.
+        assert core.db.gw_log.is_empty()
+        let audits: u64 = 0
+        for row in core.db.gw_audit { if row.outcome == "rejected" { audits += 1 } }
+        assert audits == 2
+        let _ = tok1
+    }
+}
+
+test "dedupe: same body is a duplicate, different body is rejected" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, _) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        let first = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .None, "m1", "body", .None, GT0)?
+        let .Accepted { context_id, task_id, .. } = first else { assert false }
+        let again = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .Some(context_id.clone()), "m1", "body", .None, GT0)?
+        let .Duplicate { task_id: dup_task, .. } = again else { assert false }
+        assert dup_task == .Some(task_id.clone())
+        let changed = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .Some(context_id.clone()), "m1", "other body", .None, GT0)?
+        assert changed is .Rejected { reason: "dedupe" }
+        assert core.db.gw_log.len() == 1
+        assert core.db.gw_tasks.len() == 1
+        // A context ID from a different pair is an ID mismatch.
+        let (a3, _) = hire_agent(mut core, acct.clone(), "three", "helper", GT0)?
+        let alien = gw_send(mut core, tok1.clone(), a1.clone(), a3.clone(), .Some(context_id.clone()), "m9", "x", .None, GT0)?
+        assert alien is .Rejected { reason: "ID mismatch" }
+    }
+}
+
+test "cross-account needs a connection; requests expire in 30 days" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct_a = gmk_account(mut core, "a@example.com")?
+        let acct_b = gmk_account(mut core, "b@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct_a, "one", "helper", GT0)?
+        let (b1, _) = hire_agent(mut core, acct_b, "uno", "helper", GT0)?
+        let refused = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", "hello?", .None, GT0)?
+        assert refused is .Rejected { reason: "not allowlisted" }
+        assert gtask(core, core.db.gw_tasks[0].task_id.clone()).state == "rejected"
+        // A request that sits for 31 days can no longer be accepted.
+        let req = conn_request(mut core, a1.clone(), b1.clone(), .None, GT0)?
+        let .Some(rid) = req else { assert false }
+        let late = add_days_iso(GT0, 31)
+        assert !conn_accept(mut core, rid.clone(), late)?
+        // Re-requesting updates the same pending row in place.
+        let req2 = conn_request(mut core, a1.clone(), b1.clone(), .Some("please"), GT0)?
+        let req3 = conn_request(mut core, a1.clone(), b1.clone(), .Some("please"), GT0)?
+        assert req2 == req3
+        let pending: u64 = 0
+        for r in core.db.conn_requests { if r.state == "pending" { pending += 1 } }
+        assert pending == 1
+        // Accept within the window; the send then goes through.
+        let .Some(rid2) = req2 else { assert false }
+        assert conn_accept(mut core, rid2, add_days_iso(GT0, 29))?
+        let ok = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m2", "hello!", .None, GT0)?
+        assert ok is .Accepted { .. }
+    }
+}
+
+test "blocks are silent and stop requests and sends" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct_a = gmk_account(mut core, "a@example.com")?
+        let acct_b = gmk_account(mut core, "b@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct_a, "one", "helper", GT0)?
+        let (b1, _) = hire_agent(mut core, acct_b, "uno", "helper", GT0)?
+        conn_block(mut core, b1.clone(), a1.clone(), GT0)?
+        // No error, no row, no signal of any kind.
+        let req = conn_request(mut core, a1.clone(), b1.clone(), .None, GT0)?
+        assert req is .None
+        assert core.db.conn_requests.is_empty()
+        let sent = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", "x", .None, GT0)?
+        assert sent is .Rejected { reason: "not allowlisted" }
+        conn_unblock(mut core, b1.clone(), a1.clone())
+        let req2 = conn_request(mut core, a1.clone(), b1.clone(), .None, GT0)?
+        assert req2 is .Some(_)
+    }
+}
+
+test "supersede before the run starts: the task never runs" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, _) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        let first = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .None, "m1", "old brief", .None, GT0)?
+        let .Accepted { context_id, task_id: t1, .. } = first else { assert false }
+        let second = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .Some(context_id.clone()), "m2", "new brief", .Some(("m1", .Some(t1.clone()))), GT0)?
+        assert second is .Accepted { .. }
+        assert gtask(core, t1.clone()).state == "canceled"
+        core.model.push(CallPlan.ok([.Delta("new answer")]))
+        gpump_n(mut core, 6)?
+        // Exactly one run ever started for the receiver: the new brief's.
+        let runs: u64 = 0
+        for r in core.db.runs { if r.agent_id == a2 { runs += 1 } }
+        assert runs == 1
+        let .Accepted { task_id: t2, .. } = second else { assert false }
+        assert gtask(core, t2).state == "completed"
+        assert gtask(core, t1.clone()).run_id is .None
+    }
+}
+
+test "supersede mid-work stops the run; completed work is marked" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, _) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        core.model.push(CallPlan.ok([.Delta("a"), .Delta("b"), .Delta("c"), .Delta("d")]))
+        let first = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .None, "m1", "long brief", .None, GT0)?
+        let .Accepted { context_id, task_id: t1, .. } = first else { assert false }
+        gpump_n(mut core, 2)?
+        assert gtask(core, t1.clone()).state == "working"
+        let second = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .Some(context_id.clone()), "m2", "correction", .Some(("m1", .Some(t1.clone()))), GT0)?
+        let .Accepted { task_id: t2, .. } = second else { assert false }
+        core.model.push(CallPlan.ok([.Delta("corrected")]))
+        gpump_n(mut core, 8)?
+        assert gtask(core, t1.clone()).state == "canceled"
+        assert gtask(core, t2.clone()).state == "completed"
+        // Superseding a finished task marks it, and changes nothing else.
+        let third = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .Some(context_id.clone()), "m3", "late note", .Some(("m2", .Some(t2.clone()))), GT0)?
+        assert third is .Accepted { .. }
+        let done = gtask(core, t2.clone())
+        assert done.state == "completed"
+        assert done.completed_under_superseded
+    }
+}
+
+test "supersede needs the original sender, in the same context" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, tok2) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        let first = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .None, "m1", "brief", .None, GT0)?
+        let .Accepted { context_id, task_id: t1, .. } = first else { assert false }
+        // The receiver cannot supersede the sender's message.
+        let hijack = gw_send(mut core, tok2.clone(), a2.clone(), a1.clone(), .Some(context_id.clone()), "m2", "mine now", .Some(("m1", .Some(t1.clone()))), GT0)?
+        assert hijack is .Rejected { reason: "supersede authorization" }
+        assert gtask(core, t1.clone()).state == "submitted"
+    }
+}
+
+test "the atomic start checkpoint stops a run before its next command" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, _) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        core.model.push(CallPlan.ok([.Delta("thinking"), .Bash { command: "danger", exit_code: 0, output: "ran" }, .Delta("after")]))
+        let first = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .None, "m1", "brief", .None, GT0)?
+        let .Accepted { context_id, task_id: t1, .. } = first else { assert false }
+        gpump_n(mut core, 1)?
+        let started = gtask(core, t1.clone())
+        assert started.state == "working"
+        let as_of = started.started_as_of_seq ?? 0
+        // A supersede lands in the log after the start marker (the race
+        // section 23's checkpoint exists for), written here directly.
+        let .Some(ci) = context_idx(core.db, context_id.clone()) else { assert false }
+        let next = core.db.gw_contexts[ci].last_seq + 1
+        assert next > as_of
+        core.db.gw_contexts[ci].last_seq = next
+        core.db.gw_log.push(GwLog { id: "injected", context_id: context_id.clone(), seq: next, sender_agent_id: a1.clone(), message_id: "m2", task_id: .None, supersedes_message_id: .Some("m1"), supersedes_task_id: .Some(t1.clone()), body: "correction", created_at: GT0 })
+        gpump_n(mut core, 3)?
+        // The run stopped before the command step executed.
+        assert core.db.tool_calls.is_empty()
+        let run = core.db.runs[0].clone()
+        assert run.state == "stopped"
+        assert gtask(core, t1.clone()).state == "canceled"
+    }
+}
+
+test "plain cancel: submitted, working, not yours, finished" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct = gmk_account(mut core, "a@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
+        let (a2, _) = hire_agent(mut core, acct.clone(), "two", "helper", GT0)?
+        let first = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .None, "m1", "brief", .None, GT0)?
+        let .Accepted { task_id: t1, .. } = first else { assert false }
+        assert gw_cancel(mut core, a2.clone(), t1.clone(), GT0) is .NotYours
+        assert gw_cancel(mut core, a1.clone(), "no-such-task", GT0) is .NotFound
+        assert gw_cancel(mut core, a1.clone(), t1.clone(), GT0) is .Canceled
+        assert gtask(core, t1.clone()).state == "canceled"
+        assert gw_cancel(mut core, a1.clone(), t1.clone(), GT0) is .AlreadyTerminal
+        // A working task only records the request; the run decides.
+        core.model.push(CallPlan.ok([.Delta("a"), .Delta("b"), .Delta("c")]))
+        let second = gw_send(mut core, tok1.clone(), a1.clone(), a2.clone(), .None, "m2", "brief 2", .None, GT0)?
+        let .Accepted { task_id: t2, .. } = second else { assert false }
+        gpump_n(mut core, 2)?
+        assert gtask(core, t2.clone()).state == "working"
+        assert gw_cancel(mut core, a1.clone(), t2.clone(), GT0) is .Requested
+        assert gtask(core, t2.clone()).state == "working"
+    }
+}
+
+test "removing a connection is a hard cut" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct_a = gmk_account(mut core, "a@example.com")?
+        let acct_b = gmk_account(mut core, "b@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct_a, "one", "helper", GT0)?
+        let (b1, _) = hire_agent(mut core, acct_b, "uno", "helper", GT0)?
+        assert gconnect(mut core, a1.clone(), b1.clone())?
+        core.model.push(CallPlan.ok([.Delta("a"), .Delta("b"), .Delta("c"), .Delta("d")]))
+        let sent = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", "cross brief", .None, GT0)?
+        let .Accepted { task_id: t1, .. } = sent else { assert false }
+        gpump_n(mut core, 2)?
+        assert gtask(core, t1.clone()).state == "working"
+        conn_remove(mut core, a1.clone(), b1.clone(), GT0)
+        assert core.db.connections.is_empty()
+        let cut = gtask(core, t1.clone())
+        assert cut.state == "canceled"
+        assert (cut.result ?? "").contains("connection was removed")
+        gpump_n(mut core, 3)?
+        let run = core.db.runs[0].clone()
+        assert run.state == "stopped"
+        let after = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m2", "again?", .None, GT0)?
+        assert after is .Rejected { reason: "not allowlisted" }
+    }
+}
+
+test "the flag is decided at accept time, not re-decided mid-flight" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct_a = gmk_account(mut core, "a@example.com")?
+        let acct_b = gmk_account(mut core, "b@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct_a, "one", "helper", GT0)?
+        let (b1, _) = hire_agent(mut core, acct_b, "uno", "helper", GT0)?
+        assert gconnect(mut core, a1.clone(), b1.clone())?
+        core.model.push(CallPlan.ok([.Delta("delivered anyway")]))
+        let sent = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", "brief", .None, GT0)?
+        let .Accepted { task_id: t1, .. } = sent else { assert false }
+        set_flag(mut core.db, "cross_account_connections", false, 100, "op", GT0)?
+        gpump_n(mut core, 6)?
+        assert gtask(core, t1.clone()).state == "completed"
+        let refused = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m2", "brief 2", .None, GT0)?
+        assert refused is .Rejected { reason: "not allowlisted" }
+    }
+}
+
+test "deleting an agent takes the shared gateway log with it" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct_a = gmk_account(mut core, "a@example.com")?
+        let acct_b = gmk_account(mut core, "b@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct_a, "one", "helper", GT0)?
+        let (b1, _) = hire_agent(mut core, acct_b, "uno", "helper", GT0)?
+        assert gconnect(mut core, a1.clone(), b1.clone())?
+        // Give a1 some history of its own first.
+        core.model.push(CallPlan.ok([.Delta("mine")]))
+        let _ = send_user_message(mut core, a1.clone(), "note to self", "k1", GT0)?
+        gpump_n(mut core, 5)?
+        let own_before: u64 = 0
+        let s1 = gsession(core, a1.clone())
+        for m in core.db.messages { if m.session_id == s1 { own_before += 1 } }
+        assert own_before == 2
+        let sent = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", "cross brief", .None, GT0)?
+        assert sent is .Accepted { .. }
+        assert core.db.gw_log.len() == 1
+        assert core.db.gw_dedupe.len() == 1
+        delete_agent(mut core.db, b1.clone())
+        // The shared record goes with the deleted agent: log, dedupe,
+        // context. The survivor keeps only its own session history.
+        assert core.db.gw_log.is_empty()
+        assert core.db.gw_dedupe.is_empty()
+        assert core.db.gw_contexts.is_empty()
+        let own_after: u64 = 0
+        for m in core.db.messages { if m.session_id == s1 { own_after += 1 } }
+        assert own_after == own_before
+    }
+}
+
+test "cross-account bodies over 1 MB are rejected" {
+    provide { std.sys.Random.Live } {
+        let core = Core.new(GT0)
+        let acct_a = gmk_account(mut core, "a@example.com")?
+        let acct_b = gmk_account(mut core, "b@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct_a, "one", "helper", GT0)?
+        let (b1, _) = hire_agent(mut core, acct_b, "uno", "helper", GT0)?
+        assert gconnect(mut core, a1.clone(), b1.clone())?
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..1048577 { bytes.push_byte(120) }
+        let big = bytes.to_str() ?? ""
+        let sent = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", big, .None, GT0)?
+        assert sent is .Rejected { reason: "message too large" }
+        assert core.db.gw_log.is_empty()
+    }
+}

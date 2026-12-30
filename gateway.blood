@@ -197,6 +197,12 @@ priv fn apply_supersede_cancel(mut core: Core, task_id: str, now: str) {
 /// deleted. The dedupe record is the durable half (section 12). One call
 /// drains the whole queue, so one wake serves every queued task (waste
 /// finding 8).
+/// Remove one outbox row by ID.
+priv fn drop_outbox(mut db: Db, id: str) {
+    let i = db.gw_outbox.len()
+    while i > 0 { i -= 1; if db.gw_outbox[i].id == id { let _ = try db.gw_outbox.remove(i) } }
+}
+
 pub fn gw_deliver_all(mut core: Core, now: str) needs { std.sys.Random } fails { std.os.Errno } {
     let pending: Vec<GwOutbox> = []
     for o in core.db.gw_outbox { pending.push(o.clone()) }
@@ -207,6 +213,17 @@ pub fn gw_deliver_all(mut core: Core, now: str) needs { std.sys.Random } fails {
         let ctx = core.db.gw_contexts[ci].clone()
         let receiver_id = if ctx.agent_a_id == o.sender_agent_id { ctx.agent_b_id.clone() } else { ctx.agent_a_id.clone() }
         let .Some(tid) = o.task_id else { continue }
+        // A task canceled (or rejected) before delivery is never
+        // delivered: no brief in the receiver's session, no run, no
+        // delivery-position advance. The outbox row is dropped here,
+        // the one place delivery happens.
+        if task_idx(core.db, tid.clone()) is .Some(ti) {
+            let st = core.db.gw_tasks[ti].state.clone()
+            if st == "canceled" || st == "rejected" {
+                drop_outbox(mut core.db, o.id.clone())
+                continue
+            }
+        }
         let .Some(si) = session_by_agent_idx(core.db, receiver_id.clone()) else { continue }
         let session_id = core.db.sessions[si].id.clone()
         let run_id = new_id(mut core.db)?
@@ -226,8 +243,7 @@ pub fn gw_deliver_all(mut core: Core, now: str) needs { std.sys.Random } fails {
             .Some(pi) => { if entry.seq > core.db.gw_delivery[pi].delivered_seq { core.db.gw_delivery[pi].delivered_seq = entry.seq } }
             .None => core.db.gw_delivery.push(GwDelivery { context_id: o.context_id.clone(), agent_id: receiver_id.clone(), delivered_seq: entry.seq }),
         }
-        let oi = core.db.gw_outbox.len()
-        while oi > 0 { oi -= 1; if core.db.gw_outbox[oi].id == o.id { let _ = try core.db.gw_outbox.remove(oi) } }
+        drop_outbox(mut core.db, o.id.clone())
     }
 }
 

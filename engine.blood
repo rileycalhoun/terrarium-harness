@@ -1,0 +1,585 @@
+namespace harness
+
+/// A VM boot in flight, decided by the stub at boot start.
+pub struct BootRt {
+    pub ticks_left: u64
+    pub will_fail: bool
+    pub from_state: str
+}
+
+/// The live half of a running run: the current model call's remaining
+/// script and the reply text accumulated so far. Stored events live in the
+/// database; this is only the engine's working state.
+pub struct RunRt {
+    pub steps: Vec<Step>
+    pub at: u64
+    pub is_retry: bool
+    pub model: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_reported: bool
+    pub latency_ms: u64
+    pub text: str
+}
+
+/// The harness core: the database, the two stub boundaries, and the
+/// engine's working state. Every API and gateway function takes this by
+/// `mut` and works through it.
+pub struct Core {
+    pub db: Db
+    pub model: ModelStub
+    pub vm: VmStub
+    pub rt: Map<str, RunRt>
+    pub booting: Map<str, BootRt>
+    pub coalesce_soon: Vec<str>
+}
+
+pub fn Core.new(now: str) -> Core {
+    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), booting: Map.new(), coalesce_soon: [] }
+}
+
+/// JSON-escape a string for hand-built response and event bodies.
+pub fn esc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == 34 { out.push_str("\\\"") } else if b == 92 { out.push_str("\\\\") } else if b == 10 { out.push_str("\\n") } else if b == 13 { out.push_str("\\r") } else if b == 9 { out.push_str("\\t") } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_str(harness.crypto.hex([b]))
+        } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Section 03's truncation: at most 16,000 characters kept, the first 8,000
+/// and the last 8,000, with a dropped-characters marker between. Returns
+/// the text the model sees and whether anything was cut.
+pub fn truncate_output(output: str) -> (str, bool) {
+    if output.len() <= 16000 { return (output.clone(), false) }
+    let head_end = output.floor_char_boundary(8000)
+    let tail_start = output.floor_char_boundary(output.len() - 8000)
+    let dropped = output.len() - head_end - (output.len() - tail_start)
+    ("${output[0..head_end]}\n... [$dropped characters dropped] ...\n${output[tail_start..]}", true)
+}
+
+/// Append one event to a live run's stored stream (section 11).
+priv fn emit(mut db: Db, run_id: str, type: str, data: str, now: str) {
+    let seq = next_event_seq(db, run_id)
+    db.run_events.push(RunEvent { run_id: run_id.clone(), seq: seq, type: type.clone(), data: data.clone(), created_at: now.clone() })
+}
+
+/// Write a finished agent message into a session; returns its ID. This row
+/// is the run's coalesced record once its events are dropped (section 11).
+priv fn write_agent_message(mut db: Db, session_id: str, run_id: str, body: str, now: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id(mut db)?
+    let seq = next_message_seq(db, session_id)
+    db.messages.push(Message { id: id.clone(), session_id: session_id.clone(), seq: seq, kind: "agent", from_agent_id: .None, run_id: .Some(run_id.clone()), body: body.clone(), client_key: .None, client_key_body_hash: .None, created_at: now.clone() })
+    id
+}
+
+/// Drop a finished run's stored events. The final message row must already
+/// be written; finished-run replay works from it (waste-audit finding 9).
+priv fn coalesce(mut db: Db, run_id: str) {
+    let i = db.run_events.len()
+    while i > 0 { i -= 1; if db.run_events[i].run_id == run_id { let _ = try db.run_events.remove(i) } }
+}
+
+/// Sum a run's model_call rows onto its record (section 30).
+priv fn rollup_run(mut db: Db, run_id: str) {
+    let calls: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let cache: u64 = 0
+    for c in db.model_calls {
+        if c.run_id == run_id {
+            calls += 1
+            input += c.input_tokens
+            output += c.output_tokens
+            cache += c.cache_read_tokens
+        }
+    }
+    let .Some(ri) = run_idx(db, run_id) else { return }
+    db.runs[ri].total_calls = .Some(calls)
+    db.runs[ri].total_input_tokens = .Some(input)
+    db.runs[ri].total_output_tokens = .Some(output)
+    db.runs[ri].total_cache_read_tokens = .Some(cache)
+}
+
+/// Record one model call (section 30). A failed call and its retry are two
+/// records, the second marked.
+priv fn record_call(mut db: Db, run: Run, plan: CallPlan, is_retry: bool, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id(mut db)?
+    let miss = if plan.input_tokens >= plan.cache_read_tokens { plan.input_tokens - plan.cache_read_tokens } else { 0 }
+    db.model_calls.push(ModelCall { id: id, run_id: run.id.clone(), agent_id: run.agent_id.clone(), account_id: account_of_agent(db, run.agent_id), is_retry: is_retry, model: plan.model.clone(), input_tokens: plan.input_tokens, output_tokens: plan.output_tokens, cache_read_tokens: plan.cache_read_tokens, cache_miss_tokens: miss, cache_reported: plan.cache_reported, latency_ms: plan.latency_ms, created_at: now.clone() })
+}
+
+/// The account that owns an agent ("" if the agent is gone).
+pub fn account_of_agent(db: Db, agent_id: str) -> str {
+    match agent_idx(db, agent_id) {
+        .Some(i) => db.agents[i].account_id.clone(),
+        .None => "",
+    }
+}
+
+/// Open the next model call for a run. On a fail-before-output plan the
+/// call is recorded and the one automatic retry is opened instead; only a
+/// second failure ends the run (Riley's rule, sections 01/03/11).
+/// Returns false when the run has failed and been finished.
+priv fn begin_call(mut core: Core, run_id: str, now: str) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(ri) = run_idx(core.db, run_id) else { return false }
+    let run = core.db.runs[ri].clone()
+    let plan = ModelStub.take(mut core.model)
+    if plan.fail_before_output {
+        record_call(mut core.db, run.clone(), plan.clone(), false, now)?
+        let retry = ModelStub.take(mut core.model)
+        if retry.fail_before_output {
+            record_call(mut core.db, run, retry, true, now)?
+            finish_failed(mut core, run_id, "unavailable", now)?
+            return false
+        }
+        core.rt.insert(run_id.clone(), RunRt { steps: retry.steps, at: 0, is_retry: true, model: retry.model, input_tokens: retry.input_tokens, output_tokens: retry.output_tokens, cache_read_tokens: retry.cache_read_tokens, cache_reported: retry.cache_reported, latency_ms: retry.latency_ms, text: "" })
+        return true
+    }
+    core.rt.insert(run_id.clone(), RunRt { steps: plan.steps, at: 0, is_retry: false, model: plan.model, input_tokens: plan.input_tokens, output_tokens: plan.output_tokens, cache_read_tokens: plan.cache_read_tokens, cache_reported: plan.cache_reported, latency_ms: plan.latency_ms, text: "" })
+    true
+}
+
+/// Finish a run as completed: final message first, terminal event, then
+/// coalescing, then the next queued run may start.
+priv fn finish_completed(mut core: Core, run_id: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(ri) = run_idx(core.db, run_id) else { return }
+    let run = core.db.runs[ri].clone()
+    let text = match core.rt.get_cloned(run_id) {
+        .Some(rt) => rt.text.clone(),
+        .None => "",
+    }
+    let _ = core.rt.remove(run_id)
+    let mid = write_agent_message(mut core.db, run.session_id.clone(), run_id, text.clone(), now)?
+    emit(mut core.db, run_id, "run_finished", "{\"final_message_id\":\"${esc(mid)}\"}", now)
+    let .Some(r2) = run_idx(core.db, run_id) else { return }
+    core.db.runs[r2].state = "completed"
+    core.db.runs[r2].ended_at = .Some(now.clone())
+    rollup_run(mut core.db, run_id)
+    core.coalesce_soon.push(run_id.clone())
+    complete_gateway_task(mut core, run, text, "completed", now)
+    try_start_runs(mut core, now)?
+}
+
+/// Finish a run as failed with a code from the closed list.
+priv fn finish_failed(mut core: Core, run_id: str, code: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(ri) = run_idx(core.db, run_id) else { return }
+    let run = core.db.runs[ri].clone()
+    let text = match core.rt.get_cloned(run_id) {
+        .Some(rt) => rt.text.clone(),
+        .None => "",
+    }
+    let _ = core.rt.remove(run_id)
+    if !text.is_empty() {
+        let _ = write_agent_message(mut core.db, run.session_id.clone(), run_id, text.clone(), now)?
+    }
+    emit(mut core.db, run_id, "run_failed", "{\"code\":\"$code\",\"message\":\"the run failed\"}", now)
+    let .Some(r2) = run_idx(core.db, run_id) else { return }
+    core.db.runs[r2].state = "failed"
+    core.db.runs[r2].error_code = .Some(code.clone())
+    core.db.runs[r2].ended_at = .Some(now.clone())
+    rollup_run(mut core.db, run_id)
+    core.coalesce_soon.push(run_id.clone())
+    complete_gateway_task(mut core, run, text, "failed", now)
+    try_start_runs(mut core, now)?
+}
+
+/// Finish a run as stopped (user stop, supersede-cancel, or the hard cut
+/// on connection removal). Partial text stays in the session.
+priv fn finish_stopped(mut core: Core, run_id: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(ri) = run_idx(core.db, run_id) else { return }
+    let run = core.db.runs[ri].clone()
+    let text = match core.rt.get_cloned(run_id) {
+        .Some(rt) => rt.text.clone(),
+        .None => "",
+    }
+    let _ = core.rt.remove(run_id)
+    if !text.is_empty() {
+        let _ = write_agent_message(mut core.db, run.session_id.clone(), run_id, text.clone(), now)?
+    }
+    emit(mut core.db, run_id, "run_stopped", "{}", now)
+    let .Some(r2) = run_idx(core.db, run_id) else { return }
+    core.db.runs[r2].state = "stopped"
+    core.db.runs[r2].ended_at = .Some(now.clone())
+    rollup_run(mut core.db, run_id)
+    core.coalesce_soon.push(run_id.clone())
+    complete_gateway_task(mut core, run, text, "canceled", now)
+    try_start_runs(mut core, now)?
+}
+
+/// When a gateway task's run ends, settle the task and leave the result as
+/// an entry in the sender's session (section 12). A cancelled task whose
+/// connection was removed keeps the removal note as its result instead.
+priv fn complete_gateway_task(mut core: Core, run: Run, text: str, task_state: str, now: str) {
+    let .Some(tid) = run.gateway_task_id else { return }
+    let .Some(ti) = task_idx(core.db, tid) else { return }
+    if core.db.gw_tasks[ti].state == "canceled" && core.db.gw_tasks[ti].result is .Some(_) {
+        return
+    }
+    core.db.gw_tasks[ti].state = task_state.clone()
+    core.db.gw_tasks[ti].updated_at = now.clone()
+    if task_state == "completed" {
+        core.db.gw_tasks[ti].result = .Some(text.clone())
+        let sender = core.db.gw_tasks[ti].sender_agent_id.clone()
+        let .Some(si) = session_by_agent_idx(core.db, sender) else { return }
+        let session_id = core.db.sessions[si].id.clone()
+        let seq = next_message_seq(core.db, session_id.clone())
+        let id = "result-${tid}"
+        core.db.messages.push(Message { id: id, session_id: session_id, seq: seq, kind: "agent_task", from_agent_id: .Some(run.agent_id.clone()), run_id: .None, body: text.clone(), client_key: .None, client_key_body_hash: .None, created_at: now.clone() })
+    }
+}
+
+/// Actually start a queued run whose VM is running: state, the run_started
+/// event, and the first model call. For a gateway task this is the atomic
+/// start of section 23: if a supersede for the task is already in the log,
+/// the task is cancelled instead and never starts.
+priv fn start_run(mut core: Core, run_id: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(ri) = run_idx(core.db, run_id) else { return }
+    let run = core.db.runs[ri].clone()
+    if run.gateway_task_id is .Some(tid) {
+        if task_superseded(core.db, tid) {
+            let .Some(ti) = task_idx(core.db, tid) else { return }
+            core.db.gw_tasks[ti].state = "canceled"
+            core.db.gw_tasks[ti].updated_at = now.clone()
+            let .Some(r2) = run_idx(core.db, run_id) else { return }
+            core.db.runs[r2].state = "stopped"
+            core.db.runs[r2].ended_at = .Some(now.clone())
+            return
+        }
+        let .Some(ti) = task_idx(core.db, tid) else { return }
+        let ctx = core.db.gw_tasks[ti].context_id.clone()
+        let .Some(ci) = context_idx(core.db, ctx) else { return }
+        core.db.gw_tasks[ti].started_as_of_seq = .Some(core.db.gw_contexts[ci].last_seq)
+        core.db.gw_tasks[ti].state = "working"
+        core.db.gw_tasks[ti].updated_at = now.clone()
+    }
+    let .Some(r2) = run_idx(core.db, run_id) else { return }
+    core.db.runs[r2].state = "running"
+    core.db.runs[r2].started_at = .Some(now.clone())
+    emit(mut core.db, run_id, "run_started", "{\"run_id\":\"${esc(run_id)}\",\"status\":\"working\"}", now)
+    let _ = begin_call(mut core, run_id, now)?
+}
+
+/// Whether any log entry supersedes the given task (section 23).
+pub fn task_superseded(db: Db, task_id: str) -> bool {
+    for l in db.gw_log {
+        if l.supersedes_task_id is .Some(t) && t == task_id { return true }
+    }
+    false
+}
+
+/// Whether a supersede for the task landed after the task started: the
+/// mid-work checkpoint fact (section 23).
+pub fn task_superseded_after_start(db: Db, task_id: str, started_as_of: u64) -> bool {
+    for l in db.gw_log {
+        if l.supersedes_task_id is .Some(t) && t == task_id && l.seq > started_as_of { return true }
+    }
+    false
+}
+
+/// Start queued runs wherever the rules allow: one active run per agent,
+/// the account's concurrency limit across its agents, and a running VM
+/// (kicking off a stub boot otherwise).
+pub fn try_start_runs(mut core: Core, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let agent_ids: Vec<str> = []
+    for a in core.db.agents { agent_ids.push(a.id.clone()) }
+    for agent_id in agent_ids {
+        try_start_agent(mut core, agent_id, now)?
+    }
+}
+
+priv fn try_start_agent(mut core: Core, agent_id: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    // An active run already occupies this agent.
+    for r in core.db.runs {
+        if r.agent_id == agent_id && (r.state == "running" || r.state == "stopping") { return }
+    }
+    // The oldest queued run is the head.
+    let head: Option<str> = .None
+    for r in core.db.runs {
+        if r.agent_id == agent_id && r.state == "queued" { head = .Some(r.id.clone()); break }
+    }
+    let .Some(head_id) = head else { return }
+    // The account's concurrency limit (section 12): extra work queues.
+    let account_id = account_of_agent(core.db, agent_id)
+    let .Some(ai) = account_idx(core.db, account_id.clone()) else { return }
+    let limit = core.db.accounts[ai].concurrency_limit
+    let active: u64 = 0
+    for r in core.db.runs {
+        if (r.state == "running" || r.state == "stopping") && account_of_agent(core.db, r.agent_id.clone()) == account_id { active += 1 }
+    }
+    if active >= limit { return }
+    // A boot already in flight owns the start.
+    if core.booting.contains(agent_id) { return }
+    let .Some(vi) = vm_idx(core.db, agent_id) else { return }
+    let state = core.db.vms[vi].state.clone()
+    if state == "running" {
+        start_run(mut core, head_id, now)?
+        return
+    }
+    // The VM needs a boot. The stub decides the outcome now; the delay
+    // decides when it lands.
+    if core.vm.boot_delay == 0 {
+        if core.vm.fail_boot {
+            core.db.vms[vi].state = "failed"
+            core.db.vms[vi].failure_reason = .Some("boot failed")
+            core.db.vms[vi].updated_at = now.clone()
+            vm_event(mut core.db, agent_id, "failed", .Some("boot failed"), now)?
+            emit(mut core.db, head_id, "run_started", "{\"run_id\":\"${esc(head_id)}\",\"status\":\"working\"}", now)
+            finish_failed(mut core, head_id, "unavailable", now)?
+        } else {
+            complete_boot(mut core, agent_id, state, now)?
+            start_run(mut core, head_id, now)?
+        }
+        return
+    }
+    core.booting.insert(agent_id.clone(), BootRt { ticks_left: core.vm.boot_delay, will_fail: core.vm.fail_boot, from_state: state })
+}
+
+/// Land a finished boot: VM record, lifecycle events, in creation order.
+priv fn complete_boot(mut core: Core, agent_id: str, from_state: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(vi) = vm_idx(core.db, agent_id) else { return }
+    core.db.vms[vi].state = "running"
+    core.db.vms[vi].failure_reason = .None
+    core.db.vms[vi].updated_at = now.clone()
+    if from_state == "absent" {
+        vm_event(mut core.db, agent_id, "created", .None, now)?
+        vm_event(mut core.db, agent_id, "started", .None, now)?
+    } else if from_state == "suspended" {
+        vm_event(mut core.db, agent_id, "resumed", .None, now)?
+    } else {
+        vm_event(mut core.db, agent_id, "started", .None, now)?
+    }
+}
+
+/// One engine step: boots land, gateway outbox delivers, queued runs
+/// start, and every running run advances by one scripted step. The server
+/// loop calls this continuously; tests call it directly.
+pub fn pump(mut core: Core, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    // Deferred coalescing lands one step after a run finished, so a live
+    // stream always sees the terminal event in stored form first. The
+    // final message row was written at finish time, before any drop.
+    let due = core.coalesce_soon.clone()
+    core.coalesce_soon.clear()
+    for rid in due { coalesce(mut core.db, rid) }
+    // Boots.
+    let booting_ids: Vec<str> = []
+    core.booting.for_each { k, _ => booting_ids.push(k.clone()) }
+    for agent_id in booting_ids {
+        let .Some(b) = core.booting.get_cloned(agent_id) else { continue }
+        if b.ticks_left > 1 {
+            core.booting.insert(agent_id.clone(), BootRt { ticks_left: b.ticks_left - 1, will_fail: b.will_fail, from_state: b.from_state.clone() })
+            continue
+        }
+        let _ = core.booting.remove(agent_id)
+        if b.will_fail {
+            let .Some(vi) = vm_idx(core.db, agent_id) else { continue }
+            core.db.vms[vi].state = "failed"
+            core.db.vms[vi].failure_reason = .Some("boot failed")
+            core.db.vms[vi].updated_at = now.clone()
+            vm_event(mut core.db, agent_id, "failed", .Some("boot failed"), now)?
+            // The head queued run fails to start.
+            for r in core.db.runs {
+                if r.agent_id == agent_id && r.state == "queued" {
+                    let rid = r.id.clone()
+                    emit(mut core.db, rid, "run_started", "{\"run_id\":\"${esc(rid)}\",\"status\":\"working\"}", now)
+                    finish_failed(mut core, rid, "unavailable", now)?
+                    break
+                }
+            }
+        } else {
+            complete_boot(mut core, agent_id, b.from_state.clone(), now)?
+        }
+    }
+    // Pending connection requests expire (section 17).
+    expire_requests(mut core, now)
+    // Gateway deliveries create runs; then starts; then steps.
+    gw_deliver_all(mut core, now)?
+    try_start_runs(mut core, now)?
+    let live: Vec<str> = []
+    for r in core.db.runs {
+        if r.state == "running" || r.state == "stopping" { live.push(r.id.clone()) }
+    }
+    for run_id in live {
+        step_run(mut core, run_id, now)?
+    }
+}
+
+/// Advance one running run by one step, or finish it if it is stopping.
+priv fn step_run(mut core: Core, run_id: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(ri) = run_idx(core.db, run_id) else { return }
+    let run = core.db.runs[ri].clone()
+    if run.state == "stopping" {
+        finish_stopped(mut core, run_id, now)?
+        return
+    }
+    if run.state != "running" { return }
+    let .Some(rt0) = core.rt.get_cloned(run_id) else { return }
+    if rt0.at >= rt0.steps.len() {
+        // The call's output is exhausted: record it and finish the run.
+        let plan = CallPlan { fail_before_output: false, steps: [], model: rt0.model.clone(), input_tokens: rt0.input_tokens, output_tokens: rt0.output_tokens, cache_read_tokens: rt0.cache_read_tokens, cache_reported: rt0.cache_reported, latency_ms: rt0.latency_ms }
+        record_call(mut core.db, run, plan, rt0.is_retry, now)?
+        finish_completed(mut core, run_id, now)?
+        return
+    }
+    let step = rt0.steps[rt0.at].clone()
+    // Section 23's mid-work checkpoint: before each bash call, a gateway
+    // run checks for a supersede that landed after its atomic start; if
+    // one did, the run is killed like a user stop and the call never runs.
+    if step is .Bash { .. } && run.gateway_task_id is .Some(tid) {
+        let .Some(ti) = task_idx(core.db, tid) else { return }
+        let started = core.db.gw_tasks[ti].started_as_of_seq ?? 0
+        if task_superseded_after_start(core.db, tid, started) {
+            finish_stopped(mut core, run_id, now)?
+            return
+        }
+    }
+    let rt = rt0.clone()
+    rt.at += 1
+    match step {
+        .Delta(t) => {
+            rt.text.push(t.clone())
+            core.rt.insert(run_id.clone(), rt)
+            emit(mut core.db, run_id, "text_delta", "{\"text\":\"${esc(t)}\"}", now)
+        }
+        .Activity(line) => {
+            core.rt.insert(run_id.clone(), rt)
+            emit(mut core.db, run_id, "activity", "{\"line\":\"${esc(line)}\"}", now)
+        }
+        .Bash { command, exit_code, output } => {
+            core.rt.insert(run_id.clone(), rt)
+            let (seen, cut) = truncate_output(output)
+            let seq = next_tool_seq(core.db, run_id)
+            let id = new_id(mut core.db)?
+            core.db.tool_calls.push(ToolCall { id: id, run_id: run_id.clone(), seq: seq, command: command.clone(), outcome: if exit_code == 0 { "ok" } else { "failed" }, exit_code: .Some(exit_code), output: .Some(seen), spill_path: if cut { .Some("workspace/spill/${run_id}-${seq}.txt") } else { .None }, started_at: now.clone(), ended_at: .Some(now.clone()) })
+            emit(mut core.db, run_id, "activity", "{\"line\":\"${esc(command)}\"}", now)
+        }
+    }
+}
+
+/// The outcome of a user send, as the API reports it.
+pub enum SendOutcome {
+    Started { run_id: str }
+    Queued { run_id: str, position: u64 }
+    Conflict
+}
+
+/// Queue position of a queued run within its agent's queue (1-based).
+pub fn queue_position(db: Db, agent_id: str, run_id: str) -> u64 {
+    let pos: u64 = 0
+    for r in db.runs {
+        if r.agent_id == agent_id && r.state == "queued" {
+            pos += 1
+            if r.id == run_id { return pos }
+        }
+    }
+    0
+}
+
+/// Send a user message to an agent: idempotent on client_key (section 11).
+/// A retried send returns the original run; the same key with a different
+/// body is a conflict. Creates the message and run rows, then tries to
+/// start the run under the queueing rules.
+pub fn send_user_message(mut core: Core, agent_id: str, text: str, client_key: str, now: str) -> SendOutcome needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(si) = session_by_agent_idx(core.db, agent_id) else { return .Conflict }
+    let session_id = core.db.sessions[si].id.clone()
+    if message_by_client_key_idx(core.db, session_id.clone(), client_key) is .Some(mi) {
+        let existing = core.db.messages[mi].clone()
+        if existing.client_key_body_hash is .Some(h) && h != harness.crypto.body_hash(text) {
+            return .Conflict
+        }
+        let .Some(rid) = existing.run_id else { return .Conflict }
+        let .Some(rri) = run_idx(core.db, rid.clone()) else { return .Conflict }
+        if core.db.runs[rri].state == "queued" {
+            return .Queued { run_id: rid, position: queue_position(core.db, agent_id, rid) }
+        }
+        return .Started { run_id: rid }
+    }
+    let run_id = new_id(mut core.db)?
+    let msg_id = new_id(mut core.db)?
+    let seq = next_message_seq(core.db, session_id.clone())
+    core.db.messages.push(Message { id: msg_id, session_id: session_id.clone(), seq: seq, kind: "user", from_agent_id: .None, run_id: .Some(run_id.clone()), body: text.clone(), client_key: .Some(client_key.clone()), client_key_body_hash: .Some(harness.crypto.body_hash(text)), created_at: now.clone() })
+    core.db.runs.push(Run { id: run_id.clone(), agent_id: agent_id.clone(), session_id: session_id, kind: "user", parent_run_id: .None, brief: .None, gateway_task_id: .None, state: "queued", error_code: .None, started_at: .None, ended_at: .None, total_calls: .None, total_input_tokens: .None, total_output_tokens: .None, total_cache_read_tokens: .None, wall_seconds: .None, created_at: now.clone() })
+    try_start_runs(mut core, now)?
+    let .Some(rri) = run_idx(core.db, run_id.clone()) else { return .Started { run_id: run_id } }
+    if core.db.runs[rri].state == "queued" {
+        return .Queued { run_id: run_id, position: queue_position(core.db, agent_id, run_id) }
+    }
+    .Started { run_id: run_id }
+}
+
+/// Stop a run. A queued run is cancelled in place; a running run is marked
+/// stopping and the next pump finishes it; a finished run reports its
+/// final state. Stopping never drops the agent's queue (section 11).
+pub fn stop_run(mut core: Core, run_id: str, now: str) -> Option<str> {
+    let .Some(ri) = run_idx(core.db, run_id) else { return .None }
+    let state = core.db.runs[ri].state.clone()
+    if state == "queued" {
+        core.db.runs[ri].state = "stopped"
+        core.db.runs[ri].ended_at = .Some(now.clone())
+        if core.db.runs[ri].gateway_task_id is .Some(tid) {
+            if task_idx(core.db, tid) is .Some(ti) {
+                core.db.gw_tasks[ti].state = "canceled"
+                core.db.gw_tasks[ti].updated_at = now.clone()
+            }
+        }
+        return .Some("stopped")
+    }
+    if state == "running" {
+        core.db.runs[ri].state = "stopping"
+        return .Some("stopping")
+    }
+    .Some(state)
+}
+
+/// The six agent statuses, derived from the run and VM records (section
+/// 02): never stored.
+pub fn agent_status(core: Core, agent_id: str) -> str {
+    let last_state: Option<str> = .None
+    for r in core.db.runs {
+        if r.agent_id != agent_id { continue }
+        if r.state == "running" || r.state == "stopping" { return "working" }
+        last_state = .Some(r.state.clone())
+    }
+    if core.booting.contains(agent_id) { return "waking" }
+    for r in core.db.runs {
+        if r.agent_id == agent_id && r.state == "queued" { return "queued" }
+    }
+    let .Some(vi) = vm_idx(core.db, agent_id) else { return "idle" }
+    if core.db.vms[vi].state == "failed" { return "failed to start" }
+    if last_state is .Some(s) && s == "stopped" { return "stopped" }
+    "idle"
+}
+
+/// A run's state, for the streaming transport ("" if there is no such run).
+pub fn run_state(core: Core, run_id: str) -> str {
+    match run_idx(core.db, run_id) {
+        .Some(ri) => core.db.runs[ri].state.clone(),
+        .None => "",
+    }
+}
+
+/// The highest stored event sequence for a run (0 when none are stored).
+pub fn last_event_seq(core: Core, run_id: str) -> u64 {
+    let top: u64 = 0
+    for e in core.db.run_events { if e.run_id == run_id && e.seq > top { top = e.seq } }
+    top
+}
+
+/// Hire an agent: the agent row, its dedicated session, its VM record, its
+/// loop state, and its gateway token (issued at VM creation, section 12).
+/// Returns the agent ID and the gateway token, which is shown once; only
+/// its hash is stored.
+pub fn hire_agent(mut core: Core, account_id: str, name: str, role: str, now: str) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let agent_id = new_id(mut core.db)?
+    let session_id = new_id(mut core.db)?
+    let gw_token = harness.crypto.new_token()?
+    core.db.agents.push(Agent { id: agent_id.clone(), account_id: account_id.clone(), name: name.clone(), role_prompt: role.clone(), is_host_agent: false, gateway_token_hash: .Some(harness.crypto.hash_hex(std.bytes.of_str(gw_token.clone()))), catalog_build_error: .None, created_at: now.clone() })
+    core.db.sessions.push(Session { id: session_id, agent_id: agent_id.clone(), last_read_at: .None, needs_you_dismissed_at: .None, created_at: now.clone() })
+    core.db.vms.push(Vm { agent_id: agent_id.clone(), state: "absent", deleting: false, failure_reason: .None, vcpu: 2, ram_mib: 2048, disk_gib: 20, image_hash: "stub-image", tap_name: .None, socket_path: .None, chroot_path: .None, workspace_disk_path: .None, root_disk_path: .None, created_at: now.clone(), updated_at: now.clone() })
+    core.db.loop_states.push(LoopState { agent_id: agent_id.clone(), dirty: false, last_after_run_pass_at: .None, last_memory_pass_at: .None, last_dreaming_pass_at: .None })
+    (agent_id, gw_token)
+}

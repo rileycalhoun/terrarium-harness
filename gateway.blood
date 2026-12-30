@@ -1,0 +1,389 @@
+namespace harness
+
+// The A2A gateway (sections 12, 17, 22, 23). The gateway is the single
+// writer of each per-context ordered log; accepting a message writes the
+// log row, the dedupe record, the task, and the outbox row together, or
+// none of them. Delivery is at-least-once out of the outbox, and dedupe
+// absorbs the repeats. Every accept and every reject lands in the audit
+// log, host-side, where no agent can write or erase.
+
+/// Write one audit row. Rejections can precede any trust, so every field
+/// is optional.
+priv fn audit(mut db: Db, context_id: Option<str>, sender: Option<str>, receiver: Option<str>, acct_a: Option<str>, acct_b: Option<str>, seq: Option<u64>, message_id: Option<str>, task_id: Option<str>, outcome: str, reason: Option<str>, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id(mut db)?
+    db.gw_audit.push(GwAudit { id: id, context_id: context_id.clone(), sender_agent_id: sender.clone(), receiver_agent_id: receiver.clone(), account_a_id: acct_a.clone(), account_b_id: acct_b.clone(), seq: seq, message_id: message_id.clone(), task_id: task_id.clone(), outcome: outcome.clone(), rejection_reason: reason.clone(), created_at: now.clone() })
+}
+
+/// An ISO timestamp `days` later than `now` (for the 30-day request
+/// expiry); `now` itself if it does not parse, which cannot happen for
+/// harness-minted timestamps.
+pub fn add_days_iso(now: str, days: i64) -> str {
+    let t = std.time.parse_rfc3339(now) catch { _ => return now.clone() }
+    let t2 = std.time.add(t, std.time.seconds(days * 86400)) catch { _ => return now.clone() }
+    std.time.format_rfc3339(t2)
+}
+
+/// Whether the receiver's user has blocked the sender (section 17).
+pub fn is_blocked(db: Db, receiver: str, sender: str) -> bool {
+    block_idx(db, receiver, sender) is .Some(_)
+}
+
+/// The outcome of a gateway send.
+pub enum GwOutcome {
+    Accepted { context_id: str, task_id: str, seq: u64 }
+    Duplicate { context_id: str, task_id: Option<str> }
+    Rejected { reason: str }
+}
+
+/// Send one A2A message through the gateway. The sender is authenticated
+/// by its per-agent gateway token, never by anything in the body
+/// (section 22). `supersedes` names a message in the same context, and
+/// optionally the task it corrects (section 23's Terrarium extension).
+pub fn gw_send(mut core: Core, sender_token: str, sender_id: str, receiver_id: str, context_id: Option<str>, message_id: str, body: str, supersedes: Option<(str, Option<str>)>, now: str) -> GwOutcome needs { std.sys.Random } fails { std.os.Errno } {
+    let db = core.db
+    // Authentication first; nothing else is trusted before it.
+    let .Some(si) = agent_idx(db, sender_id) else {
+        audit(mut core.db, context_id.clone(), .Some(sender_id.clone()), .Some(receiver_id.clone()), .None, .None, .None, .Some(message_id.clone()), .None, "rejected", .Some("authentication"), now)?
+        return .Rejected { reason: "authentication" }
+    }
+    let sender = db.agents[si].clone()
+    if sender.gateway_token_hash is .Some(h) && h != harness.crypto.hash_hex(std.bytes.of_str(sender_token)) {
+        audit(mut core.db, context_id.clone(), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .None, .None, .Some(message_id.clone()), .None, "rejected", .Some("authentication"), now)?
+        return .Rejected { reason: "authentication" }
+    }
+    let .Some(ri) = agent_idx(db, receiver_id) else {
+        audit(mut core.db, context_id.clone(), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .None, .None, .Some(message_id.clone()), .None, "rejected", .Some("scoping"), now)?
+        return .Rejected { reason: "scoping" }
+    }
+    let receiver = db.agents[ri].clone()
+    let cross_account = sender.account_id != receiver.account_id
+    // Resolve the context: a named one must exist and name this pair.
+    let ctx_id: str = match context_id {
+        .Some(cid) => {
+            let .Some(ci) = context_idx(db, cid.clone()) else {
+                audit(mut core.db, .Some(cid.clone()), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .Some(receiver.account_id.clone()), .None, .Some(message_id.clone()), .None, "rejected", .Some("scoping"), now)?
+                return .Rejected { reason: "ID mismatch" }
+            }
+            let c = db.gw_contexts[ci]
+            if !((c.agent_a_id == sender_id && c.agent_b_id == receiver_id) || (c.agent_a_id == receiver_id && c.agent_b_id == sender_id)) {
+                audit(mut core.db, .Some(cid.clone()), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .Some(receiver.account_id.clone()), .None, .Some(message_id.clone()), .None, "rejected", .Some("scoping"), now)?
+                return .Rejected { reason: "ID mismatch" }
+            }
+            cid.clone()
+        }
+        .None => {
+            match context_by_pair_idx(db, sender_id, receiver_id) {
+                .Some(ci) => db.gw_contexts[ci].context_id.clone(),
+                .None => {
+                    let (a, b) = if sender_id < receiver_id { (sender_id.clone(), receiver_id.clone()) } else { (receiver_id.clone(), sender_id.clone()) }
+                    let cid = new_id(mut core.db)?
+                    core.db.gw_contexts.push(GwContext { context_id: cid.clone(), agent_a_id: a, agent_b_id: b, last_seq: 0, created_at: now.clone() })
+                    cid
+                }
+            }
+        }
+    }
+    // The allowlist (sections 12, 17): same-account pairs are connected by
+    // default; cross-account pairs need a connection, no block, and the
+    // cross_account_connections flag on for both accounts.
+    if cross_account {
+        let allowed = connection_idx(core.db, sender_id, receiver_id) is .Some(_) && !is_blocked(core.db, receiver_id, sender_id)
+        let .Some(sai) = account_idx(core.db, sender.account_id.clone()) else { return .Rejected { reason: "not allowlisted" } }
+        let .Some(rai) = account_idx(core.db, receiver.account_id.clone()) else { return .Rejected { reason: "not allowlisted" } }
+        let flags_ok = flag_on(core.db, core.db.accounts[sai], "cross_account_connections") && flag_on(core.db, core.db.accounts[rai], "cross_account_connections")
+        if !allowed || !flags_ok {
+            let tid = new_id(mut core.db)?
+            core.db.gw_tasks.push(GwTask { task_id: tid.clone(), context_id: ctx_id.clone(), sender_agent_id: sender_id.clone(), receiver_agent_id: receiver_id.clone(), state: "rejected", rejection_reason: .Some("not allowlisted"), run_id: .None, started_as_of_seq: .None, completed_under_superseded: false, result: .None, created_at: now.clone(), updated_at: now.clone() })
+            audit(mut core.db, .Some(ctx_id.clone()), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .Some(receiver.account_id.clone()), .None, .Some(message_id.clone()), .Some(tid), "rejected", .Some("allowlist"), now)?
+            return .Rejected { reason: "not allowlisted" }
+        }
+        // Cross-account content is capped at 1 MB per message (section 17).
+        if body.len() > 1048576 {
+            audit(mut core.db, .Some(ctx_id.clone()), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .Some(receiver.account_id.clone()), .None, .Some(message_id.clone()), .None, "rejected", .Some("scoping"), now)?
+            return .Rejected { reason: "message too large" }
+        }
+    }
+    // Dedupe (sections 12, 22, 23): the tuple is the key, kept as long as
+    // the context log lives. Same body: the original outcome stands. A
+    // different body under the same messageId is an error.
+    if dedupe_idx(core.db, sender_id, receiver_id, ctx_id.clone(), message_id) is .Some(di) {
+        let d = core.db.gw_dedupe[di].clone()
+        if d.body_hash != harness.crypto.body_hash(body) {
+            audit(mut core.db, .Some(ctx_id.clone()), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .Some(receiver.account_id.clone()), .None, .Some(message_id.clone()), d.task_id.clone(), "rejected", .Some("dedupe"), now)?
+            return .Rejected { reason: "dedupe" }
+        }
+        return .Duplicate { context_id: ctx_id, task_id: d.task_id.clone() }
+    }
+    // Supersede authorization (section 23): only the authenticated
+    // original sender, in the same context, naming an earlier target.
+    if supersedes is .Some((target_msg, target_task)) {
+        let authorized = match log_entry_idx(core.db, ctx_id.clone(), sender_id, target_msg.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !authorized {
+            audit(mut core.db, .Some(ctx_id.clone()), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .Some(receiver.account_id.clone()), .None, .Some(message_id.clone()), .None, "rejected", .Some("supersede authorization"), now)?
+            return .Rejected { reason: "supersede authorization" }
+        }
+        // The supersede-cancel: a forced stop of the target task, distinct
+        // from a plain cancel. A terminal task refuses the cancel and the
+        // work stands, marked as completed under a superseded instruction.
+        let target_tid: Option<str> = match target_task {
+            .Some(t) => .Some(t.clone()),
+            .None => match log_entry_idx(core.db, ctx_id.clone(), sender_id, target_msg.clone()) {
+                .Some(li) => core.db.gw_log[li].task_id.clone(),
+                .None => .None,
+            },
+        }
+        if target_tid is .Some(tt) {
+            apply_supersede_cancel(mut core, tt, now)
+        }
+    }
+    // Accept, atomically: stamp the sequence, then log, task, dedupe, and
+    // outbox rows together (section 12).
+    let .Some(ci) = context_idx(core.db, ctx_id.clone()) else { return .Rejected { reason: "scoping" } }
+    let seq = core.db.gw_contexts[ci].last_seq + 1
+    core.db.gw_contexts[ci].last_seq = seq
+    let task_id = new_id(mut core.db)?
+    let log_id = new_id(mut core.db)?
+    let out_id = new_id(mut core.db)?
+    core.db.gw_tasks.push(GwTask { task_id: task_id.clone(), context_id: ctx_id.clone(), sender_agent_id: sender_id.clone(), receiver_agent_id: receiver_id.clone(), state: "submitted", rejection_reason: .None, run_id: .None, started_as_of_seq: .None, completed_under_superseded: false, result: .None, created_at: now.clone(), updated_at: now.clone() })
+    let pair: (Option<str>, Option<str>) = match supersedes {
+        .Some((m, t)) => (.Some(m.clone()), t.clone()),
+        .None => (.None, .None),
+    }
+    let (sup_msg, sup_task) = pair
+    core.db.gw_log.push(GwLog { id: log_id, context_id: ctx_id.clone(), seq: seq, sender_agent_id: sender_id.clone(), message_id: message_id.clone(), task_id: .Some(task_id.clone()), supersedes_message_id: sup_msg, supersedes_task_id: sup_task, body: body.clone(), created_at: now.clone() })
+    core.db.gw_dedupe.push(GwDedupe { sender_agent_id: sender_id.clone(), receiver_agent_id: receiver_id.clone(), context_id: ctx_id.clone(), message_id: message_id.clone(), task_id: .Some(task_id.clone()), body_hash: harness.crypto.body_hash(body), created_at: now.clone() })
+    core.db.gw_outbox.push(GwOutbox { id: out_id, context_id: ctx_id.clone(), sender_agent_id: sender_id.clone(), message_id: message_id.clone(), task_id: .Some(task_id.clone()), created_at: now.clone() })
+    audit(mut core.db, .Some(ctx_id.clone()), .Some(sender_id.clone()), .Some(receiver_id.clone()), .Some(sender.account_id.clone()), .Some(receiver.account_id.clone()), .Some(seq), .Some(message_id.clone()), .Some(task_id.clone()), "accepted", .None, now)?
+    .Accepted { context_id: ctx_id, task_id: task_id, seq: seq }
+}
+
+/// The forced stop behind a valid supersede (section 23): a submitted
+/// task is cancelled outright; a working task's run is stopped; a terminal
+/// task refuses, and a completed one is marked completed_under_superseded.
+priv fn apply_supersede_cancel(mut core: Core, task_id: str, now: str) {
+    let .Some(ti) = task_idx(core.db, task_id) else { return }
+    let task = core.db.gw_tasks[ti].clone()
+    if task.state == "submitted" {
+        core.db.gw_tasks[ti].state = "canceled"
+        core.db.gw_tasks[ti].updated_at = now.clone()
+        if task.run_id is .Some(rid) {
+            if run_idx(core.db, rid) is .Some(ri) {
+                if core.db.runs[ri].state == "queued" {
+                    core.db.runs[ri].state = "stopped"
+                    core.db.runs[ri].ended_at = .Some(now.clone())
+                }
+            }
+        }
+    } else if task.state == "working" {
+        if task.run_id is .Some(rid) {
+            if run_idx(core.db, rid) is .Some(ri) {
+                if core.db.runs[ri].state == "running" {
+                    core.db.runs[ri].state = "stopping"
+                }
+            }
+        }
+    } else if task.state == "completed" {
+        core.db.gw_tasks[ti].completed_under_superseded = true
+        core.db.gw_tasks[ti].updated_at = now.clone()
+    }
+}
+
+/// Deliver every outbox row: the message lands in the receiver's session
+/// as an agent_task, a run is created for its task, the receiver's
+/// delivery position advances to the log sequence, and the outbox row is
+/// deleted. The dedupe record is the durable half (section 12). One call
+/// drains the whole queue, so one wake serves every queued task (waste
+/// finding 8).
+pub fn gw_deliver_all(mut core: Core, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let pending: Vec<GwOutbox> = []
+    for o in core.db.gw_outbox { pending.push(o.clone()) }
+    for o in pending {
+        let .Some(li) = log_entry_idx(core.db, o.context_id.clone(), o.sender_agent_id.clone(), o.message_id.clone()) else { continue }
+        let entry = core.db.gw_log[li].clone()
+        let .Some(ci) = context_idx(core.db, o.context_id.clone()) else { continue }
+        let ctx = core.db.gw_contexts[ci].clone()
+        let receiver_id = if ctx.agent_a_id == o.sender_agent_id { ctx.agent_b_id.clone() } else { ctx.agent_a_id.clone() }
+        let .Some(tid) = o.task_id else { continue }
+        let .Some(si) = session_by_agent_idx(core.db, receiver_id.clone()) else { continue }
+        let session_id = core.db.sessions[si].id.clone()
+        let run_id = new_id(mut core.db)?
+        let msg_id = new_id(mut core.db)?
+        let seq = next_message_seq(core.db, session_id.clone())
+        core.db.messages.push(Message { id: msg_id, session_id: session_id.clone(), seq: seq, kind: "agent_task", from_agent_id: .Some(o.sender_agent_id.clone()), run_id: .Some(run_id.clone()), body: entry.body.clone(), client_key: .None, client_key_body_hash: .None, created_at: now.clone() })
+        core.db.runs.push(Run { id: run_id.clone(), agent_id: receiver_id.clone(), session_id: session_id, kind: "user", parent_run_id: .None, brief: .None, gateway_task_id: .Some(tid.clone()), state: "queued", error_code: .None, started_at: .None, ended_at: .None, total_calls: .None, total_input_tokens: .None, total_output_tokens: .None, total_cache_read_tokens: .None, wall_seconds: .None, created_at: now.clone() })
+        if task_idx(core.db, tid.clone()) is .Some(ti) {
+            core.db.gw_tasks[ti].run_id = .Some(run_id)
+        }
+        // Advance the receiver's delivery position (only the gateway does).
+        let pos_idx: Option<u64> = .None
+        for i in 0..core.db.gw_delivery.len() {
+            if core.db.gw_delivery[i].context_id == o.context_id && core.db.gw_delivery[i].agent_id == receiver_id { pos_idx = .Some(i) }
+        }
+        match pos_idx {
+            .Some(pi) => { if entry.seq > core.db.gw_delivery[pi].delivered_seq { core.db.gw_delivery[pi].delivered_seq = entry.seq } }
+            .None => core.db.gw_delivery.push(GwDelivery { context_id: o.context_id.clone(), agent_id: receiver_id.clone(), delivered_seq: entry.seq }),
+        }
+        let oi = core.db.gw_outbox.len()
+        while oi > 0 { oi -= 1; if core.db.gw_outbox[oi].id == o.id { let _ = try core.db.gw_outbox.remove(oi) } }
+    }
+}
+
+/// The per-message delivered-or-not answer a sender may see for its own
+/// messages (section 17) — computed from the receiver's delivery position,
+/// never the raw position itself.
+pub fn gw_delivered(db: Db, sender_id: str, message_id: str) -> bool {
+    for l in db.gw_log {
+        if l.sender_agent_id != sender_id || l.message_id != message_id { continue }
+        let .Some(ci) = context_idx(db, l.context_id.clone()) else { return false }
+        let ctx = db.gw_contexts[ci]
+        let receiver = if ctx.agent_a_id == sender_id { ctx.agent_b_id } else { ctx.agent_a_id }
+        for p in db.gw_delivery {
+            if p.context_id == l.context_id && p.agent_id == receiver { return p.delivered_seq >= l.seq }
+        }
+        return false
+    }
+    false
+}
+
+/// The outcome of a sender-initiated plain cancel (section 12, decided
+/// item 10): a real cancel while the task is submitted; once working, a
+/// request the receiving agent may act on, never a forced stop.
+pub enum GwCancel {
+    Canceled
+    Requested
+    AlreadyTerminal
+    NotYours
+    NotFound
+}
+
+pub fn gw_cancel(mut core: Core, sender_id: str, task_id: str, now: str) -> GwCancel {
+    let .Some(ti) = task_idx(core.db, task_id) else { return .NotFound }
+    let task = core.db.gw_tasks[ti].clone()
+    if task.sender_agent_id != sender_id { return .NotYours }
+    if task.state == "submitted" {
+        core.db.gw_tasks[ti].state = "canceled"
+        core.db.gw_tasks[ti].updated_at = now.clone()
+        if task.run_id is .Some(rid) {
+            if run_idx(core.db, rid) is .Some(ri) && core.db.runs[ri].state == "queued" {
+                core.db.runs[ri].state = "stopped"
+                core.db.runs[ri].ended_at = .Some(now.clone())
+            }
+        }
+        return .Canceled
+    }
+    if task.state == "working" { return .Requested }
+    .AlreadyTerminal
+}
+
+// ---- Cross-account connections (section 17) ----
+
+/// Ask for a connection. Agents may send requests freely; the receiving
+/// user accepts. A second pending request from the same pair updates the
+/// first instead of stacking. A block refuses silently: no pending row is
+/// created and nothing tells the requester why.
+pub fn conn_request(mut core: Core, from_agent: str, to_agent: str, note: Option<str>, now: str) -> Option<str> needs { std.sys.Random } fails { std.os.Errno } {
+    if is_blocked(core.db, to_agent, from_agent) { return .None }
+    let expires = add_days_iso(now, 30)
+    if pending_request_idx(core.db, from_agent, to_agent) is .Some(pi) {
+        core.db.conn_requests[pi].note = note.clone()
+        core.db.conn_requests[pi].expires_at = expires
+        return .Some(core.db.conn_requests[pi].id.clone())
+    }
+    let id = new_id(mut core.db)?
+    core.db.conn_requests.push(ConnRequest { id: id.clone(), from_agent_id: from_agent.clone(), to_agent_id: to_agent.clone(), note: note.clone(), state: "pending", created_at: now.clone(), expires_at: expires, decided_at: .None })
+    .Some(id)
+}
+
+/// Accept a pending request (the receiving user's one tap). An expired
+/// request is marked expired and refused.
+pub fn conn_accept(mut core: Core, request_id: str, now: str) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    let idx: Option<u64> = {
+        let found: Option<u64> = .None
+        for i in 0..core.db.conn_requests.len() { if core.db.conn_requests[i].id == request_id { found = .Some(i) } }
+        found
+    }
+    let .Some(i) = idx else { return false }
+    if core.db.conn_requests[i].state != "pending" { return false }
+    let now_ts = std.time.parse_rfc3339(now) catch { _ => return false }
+    let exp_ts = std.time.parse_rfc3339(core.db.conn_requests[i].expires_at.clone()) catch { _ => return false }
+    if now_ts > exp_ts {
+        core.db.conn_requests[i].state = "expired"
+        return false
+    }
+    core.db.conn_requests[i].state = "accepted"
+    core.db.conn_requests[i].decided_at = .Some(now.clone())
+    let from_agent = core.db.conn_requests[i].from_agent_id.clone()
+    let to_agent = core.db.conn_requests[i].to_agent_id.clone()
+    let (a, b) = if from_agent < to_agent { (from_agent, to_agent) } else { (to_agent, from_agent) }
+    if connection_idx(core.db, a.clone(), b.clone()) is .None {
+        let id = new_id(mut core.db)?
+        core.db.connections.push(Connection { id: id, agent_a_id: a, agent_b_id: b, created_at: now.clone() })
+    }
+    true
+}
+
+pub fn conn_decline(mut core: Core, request_id: str, now: str) -> bool {
+    for i in 0..core.db.conn_requests.len() {
+        if core.db.conn_requests[i].id == request_id && core.db.conn_requests[i].state == "pending" {
+            core.db.conn_requests[i].state = "declined"
+            core.db.conn_requests[i].decided_at = .Some(now.clone())
+            return true
+        }
+    }
+    false
+}
+
+/// Remove a connection (either side, no asking): new messages stop at
+/// once, and any in-flight task between the pair is cancelled — the hard
+/// cut Riley decided. The sender is told through the task's result.
+pub fn conn_remove(mut core: Core, a: str, b: str, now: str) {
+    let .Some(ci) = connection_idx(core.db, a, b) else { return }
+    let _ = try core.db.connections.remove(ci)
+    let .Some(ki) = context_by_pair_idx(core.db, a, b) else { return }
+    let ctx_id = core.db.gw_contexts[ki].context_id.clone()
+    let task_ids: Vec<str> = []
+    for t in core.db.gw_tasks {
+        if t.context_id == ctx_id && (t.state == "submitted" || t.state == "working") { task_ids.push(t.task_id.clone()) }
+    }
+    for tid in task_ids {
+        let .Some(ti) = task_idx(core.db, tid.clone()) else { continue }
+        core.db.gw_tasks[ti].state = "canceled"
+        core.db.gw_tasks[ti].result = .Some("Task cancelled: the connection was removed.")
+        core.db.gw_tasks[ti].updated_at = now.clone()
+        if core.db.gw_tasks[ti].run_id is .Some(rid) {
+            if run_idx(core.db, rid) is .Some(ri) {
+                if core.db.runs[ri].state == "queued" {
+                    core.db.runs[ri].state = "stopped"
+                    core.db.runs[ri].ended_at = .Some(now.clone())
+                } else if core.db.runs[ri].state == "running" {
+                    core.db.runs[ri].state = "stopping"
+                }
+            }
+        }
+    }
+}
+
+pub fn conn_block(mut core: Core, blocking: str, blocked: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    if block_idx(core.db, blocking, blocked) is .Some(_) { return }
+    let id = new_id(mut core.db)?
+    core.db.conn_blocks.push(ConnBlock { id: id, blocking_agent_id: blocking.clone(), blocked_agent_id: blocked.clone(), created_at: now.clone() })
+}
+
+pub fn conn_unblock(mut core: Core, blocking: str, blocked: str) {
+    if block_idx(core.db, blocking, blocked) is .Some(i) {
+        let _ = try core.db.conn_blocks.remove(i)
+    }
+}
+
+/// Mark pending requests past their 30-day expiry as expired (section 17).
+pub fn expire_requests(mut core: Core, now: str) {
+    let now_ts = std.time.parse_rfc3339(now) catch { _ => return }
+    for i in 0..core.db.conn_requests.len() {
+        if core.db.conn_requests[i].state != "pending" { continue }
+        let exp_ts = std.time.parse_rfc3339(core.db.conn_requests[i].expires_at.clone()) catch { _ => continue }
+        if now_ts > exp_ts { core.db.conn_requests[i].state = "expired" }
+    }
+}

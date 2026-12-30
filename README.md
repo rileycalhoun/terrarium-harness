@@ -1,0 +1,51 @@
+# Terrarium Harness
+
+The service core for Terrarium, written in [Blood](https://github.com/) (pinned
+v0.0.22). It implements the decided Terrarium design documents `schema.md` and
+`api-contract.md`: accounts, agents, runs, the event stream, feature flags,
+the VM lifecycle, and the agent-to-agent gateway.
+
+## What is here
+
+- `api.blood` — the eleven contract endpoints as a transport-agnostic core:
+  request in, response out, the settled shapes and error codes.
+- `server.blood` — a small HTTP transport on Blood's std sockets, plus the
+  held-open SSE stream for run events (replay via `Last-Event-ID`,
+  heartbeats, run-end coalescing).
+- `engine.blood` — agents, sessions, runs: one run at a time per agent,
+  send-order queueing, send idempotency, the one-retry model-call rule,
+  account concurrency limits, derived agent statuses.
+- `gateway.blood` — the A2A gateway: per-context ordered log with
+  gateway-stamped sequence numbers, dedupe, atomic start, supersede
+  handling, delivery positions, audit log, and cross-account connections
+  (30-day request expiry, blocks, the hard cut on removal).
+- `store.blood` — the persistence layer behind an internal interface.
+- `crypto.blood` — password hashing (argon2id from Blood std), token
+  hashing, cohort bucketing.
+- `stubs.blood` — the model-call and VM boundaries. No real model router
+  or Firecracker integration yet; the stubs drive every state transition
+  the API and statuses depend on.
+- `migrations/0001_init.sql` — the canonical SQLite schema from
+  `schema.md`, table for table.
+
+## Persistence today
+
+The store is in-memory behind the interface in `store.blood`; rows live as
+long as the process does. The SQLite schema is ready in `migrations/`, but
+the SQLite binding itself is external code, and under the project's
+Blood-first rule no external dependency is implemented until it has been
+vetted and approved. The same rule is why the server speaks plain HTTP
+locally for now: TLS arrives with a vetted package, and the core stays
+transport-agnostic until then.
+
+## Build and test
+
+```sh
+blood test    # the contract test suites
+blood check
+blood lint
+blood build
+```
+
+Run it locally with `PORT=8080 TERRARIUM_INVITE=<code> ./harness` after a
+build. Nothing here deploys anywhere yet.

@@ -1,0 +1,375 @@
+namespace harness
+
+// Contract tests for the API core (api-contract.md), driven through
+// handle() exactly as the HTTP transport drives it.
+
+const T0: str = "2026-12-30T10:00:00Z"
+
+priv fn call(mut core: Core, method: str, raw_path: str, body: str, token: str, version: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+    let headers: Vec<Header> = []
+    if !token.is_empty() { headers.push(Header { name: "authorization", value: "Bearer $token" }) }
+    if !version.is_empty() { headers.push(Header { name: "x-app-version", value: version.clone() }) }
+    let qpos = raw_path.find("?") catch { _ => raw_path.len() }
+    let (path, query) = if qpos >= raw_path.len() { (raw_path.clone(), "") } else { (raw_path[0..qpos].clone(), raw_path[qpos + 1..].clone()) }
+    handle(mut core, Request { method: method.clone(), path: path, query: query, headers: headers, body: body.clone() }, T0)?
+}
+
+priv fn fresh() -> Core needs { std.sys.Random } fails { std.os.Errno } {
+    let core = Core.new(T0)
+    seed_invite(mut core, "inv-1", T0)?
+    core
+}
+
+/// Sign up and return (account_id, device_token) parsed out of the body.
+priv fn do_signup(mut core: Core, email: str, password: str) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let resp = call(mut core, "POST", "/accounts", "{\"invite_code\":\"inv-1\",\"email\":\"$email\",\"password\":\"$password\"}", "", "")?
+    assert resp.status == 201
+    let acct = resp.body.split("\"account_id\":\"")[1].split("\"")[0].clone()
+    let token = resp.body.split("\"device_token\":\"")[1].split("\"")[0].clone()
+    (acct, token)
+}
+
+priv fn hire_ok(mut core: Core, token: str, name: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let resp = call(mut core, "POST", "/agents", "{\"name\":\"$name\",\"role\":\"helper\"}", token, "")?
+    assert resp.status == 201
+    resp.body.split("\"id\":\"")[1].split("\"")[0].clone()
+}
+
+priv fn send_ok(mut core: Core, token: str, agent_id: str, text: str, key: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+    call(mut core, "POST", "/agents/$agent_id/messages", "{\"text\":\"$text\",\"client_key\":\"$key\"}", token, "")?
+}
+
+priv fn pump_n(mut core: Core, n: u64) needs { std.sys.Random } fails { std.os.Errno } {
+    for _ in 0..n { pump(mut core, T0)? }
+}
+
+test "signup, login, logout, token revocation" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw-one")?
+        let agents = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert agents.status == 200
+        assert agents.body.contains("\"cross_account_connections\":true")
+        assert agents.body.contains("\"browser_automation\":true")
+        assert agents.body.contains("\"host_deploy\":true")
+        // Wrong password and unknown email get the same answer.
+        let bad = call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"nope\"}", "", "")?
+        assert bad.status == 401
+        let ghost = call(mut core, "POST", "/accounts/login", "{\"email\":\"ghost@example.com\",\"password\":\"pw-one\"}", "", "")?
+        assert ghost.status == 401
+        // Login issues a second token; both work.
+        let login = call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-one\",\"device_label\":\"Pixel\"}", "", "")?
+        assert login.status == 200
+        let token2 = login.body.split("\"device_token\":\"")[1].split("\"")[0].clone()
+        assert (call(mut core, "GET", "/agents", "", token2.clone(), "")?).status == 200
+        // Logout revokes only that device token.
+        assert (call(mut core, "POST", "/accounts/logout", "", token2.clone(), "")?).status == 200
+        assert (call(mut core, "GET", "/agents", "", token2.clone(), "")?).status == 401
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "")?).status == 200
+        // No token at all.
+        assert (call(mut core, "GET", "/agents", "", "", "")?).status == 401
+    }
+}
+
+test "invite codes are single-use and required" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let no_invite = call(mut core, "POST", "/accounts", "{\"invite_code\":\"wrong\",\"email\":\"x@example.com\",\"password\":\"pw\"}", "", "")?
+        assert no_invite.status == 403
+        assert no_invite.body.contains("\"code\":\"forbidden\"")
+        let _ = do_signup(mut core, "a@example.com", "pw")?
+        let reuse = call(mut core, "POST", "/accounts", "{\"invite_code\":\"inv-1\",\"email\":\"b@example.com\",\"password\":\"pw\"}", "", "")?
+        assert reuse.status == 403
+        // Duplicate email is a conflict.
+        seed_invite(mut core, "inv-2", T0)?
+        let dup = call(mut core, "POST", "/accounts", "{\"invite_code\":\"inv-2\",\"email\":\"a@example.com\",\"password\":\"pw\"}", "", "")?
+        assert dup.status == 409
+        assert dup.body.contains("\"code\":\"conflict\"")
+    }
+}
+
+test "hire, list, duplicate name, cross-account hiding" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token_a) = do_signup(mut core, "a@example.com", "pw")?
+        seed_invite(mut core, "inv-2", T0)?
+        let resp_b = call(mut core, "POST", "/accounts", "{\"invite_code\":\"inv-2\",\"email\":\"b@example.com\",\"password\":\"pw\"}", "", "")?
+        let token_b = resp_b.body.split("\"device_token\":\"")[1].split("\"")[0].clone()
+        let agent = hire_ok(mut core, token_a.clone(), "rex")?
+        let dup = call(mut core, "POST", "/agents", "{\"name\":\"rex\",\"role\":\"other\"}", token_a.clone(), "")?
+        assert dup.status == 409
+        let list = call(mut core, "GET", "/agents", "", token_a.clone(), "")?
+        assert list.body.contains("\"name\":\"rex\"")
+        assert list.body.contains("\"status\":\"idle\"")
+        // B cannot see or touch A's agent: not_found, exactly like a
+        // nonexistent ID.
+        assert (call(mut core, "GET", "/agents/$agent/messages", "", token_b.clone(), "")?).status == 404
+        assert (call(mut core, "DELETE", "/agents/$agent", "", token_b.clone(), "")?).status == 404
+        assert (call(mut core, "GET", "/agents/nope/messages", "", token_a.clone(), "")?).status == 404
+        // The same name is free in B's account.
+        let _ = hire_ok(mut core, token_b.clone(), "rex")?
+    }
+}
+
+test "a send runs to completion and lands in history" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("Hel"), .Delta("lo")]))
+        let sent = send_ok(mut core, token.clone(), agent.clone(), "hi there", "key-1")?
+        assert sent.status == 200
+        assert sent.body.contains("\"status\":\"started\"")
+        assert sent.body.contains("\"flags\":")
+        let run_id = sent.body.split("\"run_id\":\"")[1].split("\"")[0].clone()
+        pump_n(mut core, 6)?
+        let run = call(mut core, "GET", "/runs/$run_id", "", token.clone(), "")?
+        assert run.body.contains("\"status\":\"completed\"")
+        assert run.body.contains("\"outcome\":\"completed\"")
+        assert run.body.contains("\"final_message_id\":\"")
+        let history = call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?
+        assert history.body.contains("\"text\":\"hi there\"")
+        assert history.body.contains("\"text\":\"Hello\"")
+        assert history.body.contains("\"sender\":\"user\"")
+        assert history.body.contains("\"sender\":\"agent\"")
+        // One extra pump lands the deferred coalescing; replay then works
+        // from the coalesced record.
+        pump_n(mut core, 1)?
+        assert core.db.run_events.is_empty()
+        let events = call(mut core, "GET", "/runs/$run_id/events", "", token.clone(), "")?
+        assert events.status == 200
+        assert events.body.contains("event: run_started")
+        assert events.body.contains("event: text_delta")
+        assert events.body.contains("\"text\":\"Hello\"")
+        assert events.body.contains("event: run_finished")
+        let row = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row.body.contains("\"status\":\"idle\"")
+        assert row.body.contains("\"preview\":\"Hello\"")
+    }
+}
+
+test "idempotent sends and the conflict rule" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("one")]))
+        let first = send_ok(mut core, token.clone(), agent.clone(), "body", "key-9")?
+        let run_id = first.body.split("\"run_id\":\"")[1].split("\"")[0].clone()
+        let again = send_ok(mut core, token.clone(), agent.clone(), "body", "key-9")?
+        assert again.body.contains("\"run_id\":\"$run_id\"")
+        let changed = send_ok(mut core, token.clone(), agent.clone(), "different", "key-9")?
+        assert changed.status == 409
+        assert changed.body.contains("\"code\":\"conflict\"")
+        pump_n(mut core, 5)?
+        assert core.db.runs.len() == 1
+        assert core.db.messages.len() == 2
+    }
+}
+
+test "queueing: one run at a time, in send order" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("a"), .Delta("b"), .Delta("c")]))
+        core.model.push(CallPlan.ok([.Delta("z")]))
+        let first = send_ok(mut core, token.clone(), agent.clone(), "first", "k1")?
+        assert first.body.contains("\"status\":\"started\"")
+        let second = send_ok(mut core, token.clone(), agent.clone(), "second", "k2")?
+        assert second.body.contains("\"status\":\"queued\"")
+        assert second.body.contains("\"queue_position\":1")
+        pump_n(mut core, 10)?
+        let history = call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?
+        // Both user messages land at send time; the replies follow in
+        // run order: first, second, abc, z.
+        let i1 = history.body.find("\"text\":\"first\"")?
+        let i2 = history.body.find("\"text\":\"second\"")?
+        let i3 = history.body.find("\"text\":\"abc\"")?
+        let i4 = history.body.find("\"text\":\"z\"")?
+        assert i1 < i2 && i2 < i3 && i3 < i4
+    }
+}
+
+test "the one-retry rule for model calls" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        // Fail before output, then succeed: the run completes, and both
+        // calls are recorded, the second marked as the retry.
+        core.model.push(CallPlan.fail())
+        core.model.push(CallPlan.ok([.Delta("recovered")]))
+        let sent = send_ok(mut core, token.clone(), agent.clone(), "go", "k1")?
+        let run_id = sent.body.split("\"run_id\":\"")[1].split("\"")[0].clone()
+        pump_n(mut core, 5)?
+        let run = call(mut core, "GET", "/runs/$run_id", "", token.clone(), "")?
+        assert run.body.contains("\"status\":\"completed\"")
+        assert core.db.model_calls.len() == 2
+        assert !core.db.model_calls[0].is_retry
+        assert core.db.model_calls[1].is_retry
+        // Fail twice: the run ends as failed, with no agent reply.
+        core.model.push(CallPlan.fail())
+        core.model.push(CallPlan.fail())
+        let sent2 = send_ok(mut core, token.clone(), agent.clone(), "go again", "k2")?
+        let run2 = sent2.body.split("\"run_id\":\"")[1].split("\"")[0].clone()
+        pump_n(mut core, 3)?
+        let failed = call(mut core, "GET", "/runs/$run2", "", token.clone(), "")?
+        assert failed.body.contains("\"status\":\"failed\"")
+        assert failed.body.contains("\"outcome\":\"failed\"")
+        let history = call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?
+        assert !history.body.contains("\"text\":\"\"")
+    }
+}
+
+test "stop ends a run and keeps the queue" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("1"), .Delta("2"), .Delta("3"), .Delta("4")]))
+        core.model.push(CallPlan.ok([.Delta("next")]))
+        let sent = send_ok(mut core, token.clone(), agent.clone(), "long", "k1")?
+        let run_id = sent.body.split("\"run_id\":\"")[1].split("\"")[0].clone()
+        let queued = send_ok(mut core, token.clone(), agent.clone(), "after", "k2")?
+        assert queued.body.contains("\"status\":\"queued\"")
+        pump_n(mut core, 1)?
+        let stopped = call(mut core, "POST", "/runs/$run_id/stop", "", token.clone(), "")?
+        assert stopped.status == 200
+        pump_n(mut core, 8)?
+        let run = call(mut core, "GET", "/runs/$run_id", "", token.clone(), "")?
+        assert run.body.contains("\"status\":\"stopped\"")
+        // The queued message still ran afterwards.
+        let history = call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?
+        assert history.body.contains("\"text\":\"next\"")
+        // Stopping a finished run is a normal reply, not an error.
+        let again = call(mut core, "POST", "/runs/$run_id/stop", "", token.clone(), "")?
+        assert again.status == 200
+        assert again.body.contains("\"status\":\"stopped\"")
+    }
+}
+
+test "maintenance pauses new runs, history stays readable" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        config_set(mut core.db, "maintenance_mode", "on", "op", T0)
+        let sent = send_ok(mut core, token.clone(), agent.clone(), "hi", "k1")?
+        assert sent.status == 503
+        assert sent.body.contains("\"code\":\"maintenance\"")
+        assert (call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?).status == 200
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "")?).status == 200
+        config_set(mut core.db, "maintenance_mode", "off", "op", T0)
+        core.model.push(CallPlan.ok([.Delta("back")]))
+        assert (send_ok(mut core, token.clone(), agent.clone(), "hi", "k1")?).status == 200
+    }
+}
+
+test "minimum version is a total block" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        config_set(mut core.db, "min_app_version", "2.0.0", "op", T0)
+        let old = call(mut core, "GET", "/agents", "", token.clone(), "1.9.9")?
+        assert old.status == 403
+        assert old.body.contains("\"code\":\"update_required\"")
+        // The login screen is blocked too, and logout is refused.
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw\"}", "", "1.0.0")?).status == 403
+        assert (call(mut core, "POST", "/accounts/logout", "", token.clone(), "1.0.0")?).status == 403
+        // A current version works.
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "2.0.0")?).status == 200
+        // A run already going is not cut off when the minimum rises.
+        core.model.push(CallPlan.ok([.Delta("x"), .Delta("y")]))
+        let sent = call(mut core, "POST", "/agents/$agent/messages", "{\"text\":\"go\",\"client_key\":\"k1\"}", token.clone(), "2.0.0")?
+        assert sent.status == 200
+        config_set(mut core.db, "min_app_version", "3.0.0", "op", T0)
+        pump_n(mut core, 5)?
+        let run_id = sent.body.split("\"run_id\":\"")[1].split("\"")[0].clone()
+        assert run_state(core, run_id) == "completed"
+    }
+}
+
+test "message size limits" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..32769 { bytes.push_byte(120) }
+        let big = bytes.to_str() ?? ""
+        let sent = send_ok(mut core, token.clone(), agent.clone(), big, "k1")?
+        assert sent.status == 400
+        assert sent.body.contains("\"code\":\"invalid\"")
+        let empty = send_ok(mut core, token.clone(), agent.clone(), "", "k2")?
+        assert empty.status == 400
+    }
+}
+
+test "live replay honours Last-Event-ID" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("a"), .Delta("b"), .Delta("c"), .Delta("d")]))
+        let sent = send_ok(mut core, token.clone(), agent.clone(), "go", "k1")?
+        let run_id = sent.body.split("\"run_id\":\"")[1].split("\"")[0].clone()
+        pump_n(mut core, 3)?
+        let headers: Vec<Header> = [Header { name: "authorization", value: "Bearer $token" }, Header { name: "last-event-id", value: "2" }]
+        let resp = handle(mut core, Request { method: "GET", path: "/runs/$run_id/events", query: "", headers: headers, body: "" }, T0)?
+        assert resp.status == 200
+        assert !resp.body.contains("id: 1\n")
+        assert !resp.body.contains("id: 2\n")
+        assert resp.body.contains("id: 3\n")
+        assert resp.body.contains("id: 4\n")
+    }
+}
+
+test "password change revokes every token" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (acct, token1) = do_signup(mut core, "a@example.com", "pw-old")?
+        let login = call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-old\"}", "", "")?
+        let token2 = login.body.split("\"device_token\":\"")[1].split("\"")[0].clone()
+        assert change_password(mut core, acct, "pw-new", T0)?
+        assert (call(mut core, "GET", "/agents", "", token1.clone(), "")?).status == 401
+        assert (call(mut core, "GET", "/agents", "", token2.clone(), "")?).status == 401
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-old\"}", "", "")?).status == 401
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-new\"}", "", "")?).status == 200
+    }
+}
+
+test "delete agent removes it everywhere" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("hi")]))
+        let _ = send_ok(mut core, token.clone(), agent.clone(), "go", "k1")?
+        pump_n(mut core, 5)?
+        assert (call(mut core, "DELETE", "/agents/$agent", "", token.clone(), "")?).status == 200
+        assert core.db.agents.is_empty()
+        assert core.db.sessions.is_empty()
+        assert core.db.messages.is_empty()
+        assert core.db.runs.is_empty()
+        assert core.db.vms.is_empty()
+        assert (call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?).status == 404
+    }
+}
+
+test "flags flip at run start, never mid-run" {
+    provide { std.sys.Random.Live } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        set_flag(mut core.db, "browser_automation", false, 100, "op", T0)?
+        let list = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert list.body.contains("\"browser_automation\":false")
+        assert list.body.contains("\"cross_account_connections\":true")
+        // The send response carries the same resolved flags.
+        core.model.push(CallPlan.ok([.Delta("x")]))
+        let sent = send_ok(mut core, token.clone(), agent.clone(), "go", "k1")?
+        assert sent.body.contains("\"browser_automation\":false")
+    }
+}

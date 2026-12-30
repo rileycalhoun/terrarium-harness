@@ -1,0 +1,738 @@
+namespace harness
+
+// The persistence layer. GAP, stated plainly: schema.md settles on SQLite,
+// and Blood's SQLite bindings (pkg/bsqlite, pkg/sql) are fetched external
+// packages. Under Riley's Blood-first rule they may not be implemented until
+// vetted by an agent and approved by Riley, so this build keeps the same
+// tables, constraints, and access patterns in pure Blood, in memory, behind
+// this file's functions. Nothing outside this file touches the row vectors
+// directly, so swapping this layer for real SQLite later (executing
+// migrations/0001_init.sql, which mirrors these tables column for column)
+// changes no caller. Durability across a harness restart is the known cost
+// until then: rows live as long as the process does.
+
+pub struct Account {
+    pub id: str
+    pub username: str
+    pub password_hash: str
+    pub concurrency_limit: u64
+    pub in_first_stage: bool
+    pub created_at: str
+}
+
+pub struct Invite {
+    pub id: str
+    pub code: str
+    pub created_at: str
+    pub redeemed_by_account_id: Option<str>
+    pub redeemed_at: Option<str>
+}
+
+pub struct DeviceToken {
+    pub id: str
+    pub account_id: str
+    pub token_hash: str
+    pub device_label: Option<str>
+    pub push_token: Option<str>
+    pub created_at: str
+    pub revoked_at: Option<str>
+}
+
+pub struct RouterKey {
+    pub account_id: str
+    pub label: str
+    pub secret_ref: str
+    pub created_at: str
+    pub revoked_at: Option<str>
+}
+
+pub struct Agent {
+    pub id: str
+    pub account_id: str
+    pub name: str
+    pub role_prompt: str
+    pub is_host_agent: bool
+    pub gateway_token_hash: Option<str>
+    pub catalog_build_error: Option<str>
+    pub created_at: str
+}
+
+pub struct Vm {
+    pub agent_id: str
+    pub state: str
+    pub deleting: bool
+    pub failure_reason: Option<str>
+    pub vcpu: u64
+    pub ram_mib: u64
+    pub disk_gib: u64
+    pub image_hash: str
+    pub tap_name: Option<str>
+    pub socket_path: Option<str>
+    pub chroot_path: Option<str>
+    pub workspace_disk_path: Option<str>
+    pub root_disk_path: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct VmEvent {
+    pub id: str
+    pub agent_id: str
+    pub event: str
+    pub detail: Option<str>
+    pub duration_ms: Option<i64>
+    pub fc_memory_bytes: Option<i64>
+    pub created_at: str
+}
+
+pub struct SnapshotRow {
+    pub id: str
+    pub agent_id: str
+    pub chain_id: str
+    pub seq_in_chain: u64
+    pub kind: str
+    pub file_path: str
+    pub hash: str
+    pub created_at: str
+}
+
+pub struct Session {
+    pub id: str
+    pub agent_id: str
+    pub last_read_at: Option<str>
+    pub needs_you_dismissed_at: Option<str>
+    pub created_at: str
+}
+
+pub struct Message {
+    pub id: str
+    pub session_id: str
+    pub seq: u64
+    pub kind: str
+    pub from_agent_id: Option<str>
+    pub run_id: Option<str>
+    pub body: str
+    pub client_key: Option<str>
+    pub client_key_body_hash: Option<str>
+    pub created_at: str
+}
+
+pub struct Run {
+    pub id: str
+    pub agent_id: str
+    pub session_id: str
+    pub kind: str
+    pub parent_run_id: Option<str>
+    pub brief: Option<str>
+    pub gateway_task_id: Option<str>
+    pub state: str
+    pub error_code: Option<str>
+    pub started_at: Option<str>
+    pub ended_at: Option<str>
+    pub total_calls: Option<u64>
+    pub total_input_tokens: Option<u64>
+    pub total_output_tokens: Option<u64>
+    pub total_cache_read_tokens: Option<u64>
+    pub wall_seconds: Option<f64>
+    pub created_at: str
+}
+
+pub struct RunEvent {
+    pub run_id: str
+    pub seq: u64
+    pub type: str
+    pub data: str
+    pub created_at: str
+}
+
+pub struct ToolCall {
+    pub id: str
+    pub run_id: str
+    pub seq: u64
+    pub command: str
+    pub outcome: str
+    pub exit_code: Option<i64>
+    pub output: Option<str>
+    pub spill_path: Option<str>
+    pub started_at: str
+    pub ended_at: Option<str>
+}
+
+pub struct GwContext {
+    pub context_id: str
+    pub agent_a_id: str
+    pub agent_b_id: str
+    pub last_seq: u64
+    pub created_at: str
+}
+
+pub struct GwLog {
+    pub id: str
+    pub context_id: str
+    pub seq: u64
+    pub sender_agent_id: str
+    pub message_id: str
+    pub task_id: Option<str>
+    pub supersedes_message_id: Option<str>
+    pub supersedes_task_id: Option<str>
+    pub body: str
+    pub created_at: str
+}
+
+pub struct GwTask {
+    pub task_id: str
+    pub context_id: str
+    pub sender_agent_id: str
+    pub receiver_agent_id: str
+    pub state: str
+    pub rejection_reason: Option<str>
+    pub run_id: Option<str>
+    pub started_as_of_seq: Option<u64>
+    pub completed_under_superseded: bool
+    pub result: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct GwOutbox {
+    pub id: str
+    pub context_id: str
+    pub sender_agent_id: str
+    pub message_id: str
+    pub task_id: Option<str>
+    pub created_at: str
+}
+
+pub struct GwDedupe {
+    pub sender_agent_id: str
+    pub receiver_agent_id: str
+    pub context_id: str
+    pub message_id: str
+    pub task_id: Option<str>
+    pub body_hash: str
+    pub created_at: str
+}
+
+pub struct GwDelivery {
+    pub context_id: str
+    pub agent_id: str
+    pub delivered_seq: u64
+}
+
+pub struct GwAudit {
+    pub id: str
+    pub context_id: Option<str>
+    pub sender_agent_id: Option<str>
+    pub receiver_agent_id: Option<str>
+    pub account_a_id: Option<str>
+    pub account_b_id: Option<str>
+    pub seq: Option<u64>
+    pub message_id: Option<str>
+    pub task_id: Option<str>
+    pub outcome: str
+    pub rejection_reason: Option<str>
+    pub created_at: str
+}
+
+pub struct ConnRequest {
+    pub id: str
+    pub from_agent_id: str
+    pub to_agent_id: str
+    pub note: Option<str>
+    pub state: str
+    pub created_at: str
+    pub expires_at: str
+    pub decided_at: Option<str>
+}
+
+pub struct Connection {
+    pub id: str
+    pub agent_a_id: str
+    pub agent_b_id: str
+    pub created_at: str
+}
+
+pub struct ConnBlock {
+    pub id: str
+    pub blocking_agent_id: str
+    pub blocked_agent_id: str
+    pub created_at: str
+}
+
+pub struct FeatureFlag {
+    pub name: str
+    pub enabled: bool
+    pub rollout_percent: u64
+    pub updated_at: str
+    pub updated_by: str
+}
+
+pub struct FlagChange {
+    pub id: str
+    pub flag_name: str
+    pub old_value: str
+    pub new_value: str
+    pub changed_by: str
+    pub changed_at: str
+}
+
+pub struct ConfigRow {
+    pub key: str
+    pub value: str
+    pub updated_at: str
+    pub updated_by: str
+}
+
+pub struct ModelCall {
+    pub id: str
+    pub run_id: str
+    pub agent_id: str
+    pub account_id: str
+    pub is_retry: bool
+    pub model: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_miss_tokens: u64
+    pub cache_reported: bool
+    pub latency_ms: u64
+    pub created_at: str
+}
+
+pub struct McpServer {
+    pub agent_id: str
+    pub server_name: str
+    pub pinned_version: str
+    pub tool_list_hash: str
+    pub enabled_toolsets: str
+    pub state: str
+    pub credential_secret_ref: Option<str>
+    pub credential_rotated_at: Option<str>
+    pub updated_at: str
+}
+
+pub struct SkillAudit {
+    pub id: str
+    pub skill_name: str
+    pub source_repo: str
+    pub path_in_repo: str
+    pub pinned_sha: str
+    pub auditor: str
+    pub audited_at: str
+    pub outcome: str
+    pub license: str
+    pub notes_and_strips: str
+    pub verification_notes: str
+}
+
+pub struct ImportedSkill {
+    pub id: str
+    pub agent_id: str
+    pub skill_name: str
+    pub audit_record_id: str
+    pub files_hash: str
+    pub imported_at: str
+}
+
+pub struct HostGrant {
+    pub id: str
+    pub agent_id: str
+    pub host_account: str
+    pub key_fingerprint: str
+    pub granted_at: str
+    pub revoked_at: Option<str>
+}
+
+pub struct LoopState {
+    pub agent_id: str
+    pub dirty: bool
+    pub last_after_run_pass_at: Option<str>
+    pub last_memory_pass_at: Option<str>
+    pub last_dreaming_pass_at: Option<str>
+}
+
+/// The whole database as one value. One harness process owns it (section 01).
+pub struct Db {
+    pub accounts: Vec<Account>
+    pub invites: Vec<Invite>
+    pub device_tokens: Vec<DeviceToken>
+    pub router_keys: Vec<RouterKey>
+    pub agents: Vec<Agent>
+    pub vms: Vec<Vm>
+    pub vm_events: Vec<VmEvent>
+    pub snapshots: Vec<SnapshotRow>
+    pub sessions: Vec<Session>
+    pub messages: Vec<Message>
+    pub runs: Vec<Run>
+    pub run_events: Vec<RunEvent>
+    pub tool_calls: Vec<ToolCall>
+    pub gw_contexts: Vec<GwContext>
+    pub gw_log: Vec<GwLog>
+    pub gw_tasks: Vec<GwTask>
+    pub gw_outbox: Vec<GwOutbox>
+    pub gw_dedupe: Vec<GwDedupe>
+    pub gw_delivery: Vec<GwDelivery>
+    pub gw_audit: Vec<GwAudit>
+    pub conn_requests: Vec<ConnRequest>
+    pub connections: Vec<Connection>
+    pub conn_blocks: Vec<ConnBlock>
+    pub feature_flags: Vec<FeatureFlag>
+    pub flag_changes: Vec<FlagChange>
+    pub config: Vec<ConfigRow>
+    pub model_calls: Vec<ModelCall>
+    pub mcp_servers: Vec<McpServer>
+    pub skill_audits: Vec<SkillAudit>
+    pub imported_skills: Vec<ImportedSkill>
+    pub host_grants: Vec<HostGrant>
+    pub loop_states: Vec<LoopState>
+    pub id_counter: u64
+}
+
+/// A fresh database with the decided initial flag set seeded (api-contract.md:
+/// the three day-one flags, all on, full rollout).
+pub fn Db.new(now: str) -> Db {
+    let db = Db {
+        accounts: [], invites: [], device_tokens: [], router_keys: [],
+        agents: [], vms: [], vm_events: [], snapshots: [], sessions: [],
+        messages: [], runs: [], run_events: [], tool_calls: [],
+        gw_contexts: [], gw_log: [], gw_tasks: [], gw_outbox: [],
+        gw_dedupe: [], gw_delivery: [], gw_audit: [], conn_requests: [],
+        connections: [], conn_blocks: [], feature_flags: [], flag_changes: [],
+        config: [], model_calls: [], mcp_servers: [], skill_audits: [],
+        imported_skills: [], host_grants: [], loop_states: [], id_counter: 0,
+    }
+    for name in ["cross_account_connections", "browser_automation", "host_deploy"] {
+        db.feature_flags.push(FeatureFlag { name: name.clone(), enabled: true, rollout_percent: 100, updated_at: now.clone(), updated_by: "system" })
+    }
+    db
+}
+
+/// Mint an opaque ID. Random bytes plus a per-database counter, hashed, so
+/// IDs are unique even under a deterministic test Random layer.
+pub fn new_id(mut db: Db) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    db.id_counter += 1
+    let seed = harness.crypto.random_bytes(16)?
+    let material = std.bytes.Bytes.new()
+    material.push_bytes(seed.view_of())
+    material.push_u64_le(db.id_counter)
+    let h = harness.crypto.hash_hex(material.view_of())
+    h[0..32].clone()
+}
+
+// ---- lookups (linear scans; the harness's tables are small per host) ----
+
+pub fn account_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.accounts.len() { if db.accounts[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn account_by_username_idx(db: Db, username: str) -> Option<u64> {
+    for i in 0..db.accounts.len() { if db.accounts[i].username == username { return .Some(i) } }
+    .None
+}
+
+pub fn invite_idx(db: Db, code: str) -> Option<u64> {
+    for i in 0..db.invites.len() { if db.invites[i].code == code { return .Some(i) } }
+    .None
+}
+
+pub fn token_idx(db: Db, token_hash: str) -> Option<u64> {
+    for i in 0..db.device_tokens.len() { if db.device_tokens[i].token_hash == token_hash { return .Some(i) } }
+    .None
+}
+
+pub fn agent_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.agents.len() { if db.agents[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn agent_by_name_idx(db: Db, account_id: str, name: str) -> Option<u64> {
+    for i in 0..db.agents.len() {
+        if db.agents[i].account_id == account_id && db.agents[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn vm_idx(db: Db, agent_id: str) -> Option<u64> {
+    for i in 0..db.vms.len() { if db.vms[i].agent_id == agent_id { return .Some(i) } }
+    .None
+}
+
+pub fn session_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.sessions.len() { if db.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn session_by_agent_idx(db: Db, agent_id: str) -> Option<u64> {
+    for i in 0..db.sessions.len() { if db.sessions[i].agent_id == agent_id { return .Some(i) } }
+    .None
+}
+
+pub fn run_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.runs.len() { if db.runs[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn message_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.messages.len() { if db.messages[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The message sent under a client idempotency key in one session, if any.
+pub fn message_by_client_key_idx(db: Db, session_id: str, client_key: str) -> Option<u64> {
+    for i in 0..db.messages.len() {
+        let m = db.messages[i]
+        if m.session_id == session_id && m.client_key is .Some(k) && k == client_key { return .Some(i) }
+    }
+    .None
+}
+
+/// Next message sequence within a session (max + 1).
+pub fn next_message_seq(db: Db, session_id: str) -> u64 {
+    let top: u64 = 0
+    for m in db.messages { if m.session_id == session_id && m.seq > top { top = m.seq } }
+    top + 1
+}
+
+/// Next run-event sequence within a live run (count + 1; events are only
+/// ever dropped wholesale, at coalescing).
+pub fn next_event_seq(db: Db, run_id: str) -> u64 {
+    let n: u64 = 0
+    for e in db.run_events { if e.run_id == run_id { n += 1 } }
+    n + 1
+}
+
+/// Next tool-call sequence within a run.
+pub fn next_tool_seq(db: Db, run_id: str) -> u64 {
+    let top: u64 = 0
+    for t in db.tool_calls { if t.run_id == run_id && t.seq > top { top = t.seq } }
+    top + 1
+}
+
+pub fn context_idx(db: Db, context_id: str) -> Option<u64> {
+    for i in 0..db.gw_contexts.len() { if db.gw_contexts[i].context_id == context_id { return .Some(i) } }
+    .None
+}
+
+/// The context for an agent pair, whichever order they were stored in.
+pub fn context_by_pair_idx(db: Db, a: str, b: str) -> Option<u64> {
+    for i in 0..db.gw_contexts.len() {
+        let c = db.gw_contexts[i]
+        if (c.agent_a_id == a && c.agent_b_id == b) || (c.agent_a_id == b && c.agent_b_id == a) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn task_idx(db: Db, task_id: str) -> Option<u64> {
+    for i in 0..db.gw_tasks.len() { if db.gw_tasks[i].task_id == task_id { return .Some(i) } }
+    .None
+}
+
+pub fn dedupe_idx(db: Db, sender: str, receiver: str, context_id: str, message_id: str) -> Option<u64> {
+    for i in 0..db.gw_dedupe.len() {
+        let d = db.gw_dedupe[i]
+        if d.sender_agent_id == sender && d.receiver_agent_id == receiver && d.context_id == context_id && d.message_id == message_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn log_entry_idx(db: Db, context_id: str, sender: str, message_id: str) -> Option<u64> {
+    for i in 0..db.gw_log.len() {
+        let l = db.gw_log[i]
+        if l.context_id == context_id && l.sender_agent_id == sender && l.message_id == message_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn connection_idx(db: Db, a: str, b: str) -> Option<u64> {
+    for i in 0..db.connections.len() {
+        let c = db.connections[i]
+        if (c.agent_a_id == a && c.agent_b_id == b) || (c.agent_a_id == b && c.agent_b_id == a) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn block_idx(db: Db, blocking: str, blocked: str) -> Option<u64> {
+    for i in 0..db.conn_blocks.len() {
+        if db.conn_blocks[i].blocking_agent_id == blocking && db.conn_blocks[i].blocked_agent_id == blocked { return .Some(i) }
+    }
+    .None
+}
+
+pub fn pending_request_idx(db: Db, from_agent: str, to_agent: str) -> Option<u64> {
+    for i in 0..db.conn_requests.len() {
+        let r = db.conn_requests[i]
+        if r.from_agent_id == from_agent && r.to_agent_id == to_agent && r.state == "pending" { return .Some(i) }
+    }
+    .None
+}
+
+pub fn flag_idx(db: Db, name: str) -> Option<u64> {
+    for i in 0..db.feature_flags.len() { if db.feature_flags[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A flag's effective state for one account: the row's enabled bit, the
+/// first-stage override, then the stable-hash cohort (sections 11, 32).
+/// A flag with no row is a day-one flag nobody has turned off: on.
+pub fn flag_on(db: Db, account: Account, name: str) -> bool {
+    let .Some(i) = flag_idx(db, name) else { return true }
+    let f = db.feature_flags[i]
+    if !f.enabled { return false }
+    if account.in_first_stage { return true }
+    harness.crypto.cohort_bucket(account.id) < f.rollout_percent
+}
+
+/// Set a flag and log the flip (section 32). Host-side only; no API endpoint.
+pub fn set_flag(mut db: Db, name: str, enabled: bool, rollout_percent: u64, by: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let old = match flag_idx(db, name) {
+        .Some(i) => "${db.feature_flags[i].enabled}/${db.feature_flags[i].rollout_percent}",
+        .None => "absent",
+    }
+    match flag_idx(db, name) {
+        .Some(i) => {
+            db.feature_flags[i].enabled = enabled
+            db.feature_flags[i].rollout_percent = rollout_percent
+            db.feature_flags[i].updated_at = now.clone()
+            db.feature_flags[i].updated_by = by.clone()
+        }
+        .None => db.feature_flags.push(FeatureFlag { name: name.clone(), enabled: enabled, rollout_percent: rollout_percent, updated_at: now.clone(), updated_by: by.clone() }),
+    }
+    let id = new_id(mut db)?
+    db.flag_changes.push(FlagChange { id: id, flag_name: name.clone(), old_value: old, new_value: "$enabled/$rollout_percent", changed_by: by.clone(), changed_at: now.clone() })
+}
+
+pub fn config_get(db: Db, key: str) -> Option<str> {
+    for r in db.config { if r.key == key { return .Some(r.value.clone()) } }
+    .None
+}
+
+pub fn config_set(mut db: Db, key: str, value: str, by: str, now: str) {
+    for i in 0..db.config.len() {
+        if db.config[i].key == key {
+            db.config[i].value = value.clone()
+            db.config[i].updated_at = now.clone()
+            db.config[i].updated_by = by.clone()
+            return
+        }
+    }
+    db.config.push(ConfigRow { key: key.clone(), value: value.clone(), updated_at: now.clone(), updated_by: by.clone() })
+}
+
+/// Maintenance mode: a harness_config row, read live (sections 11, 32).
+pub fn maintenance_on(db: Db) -> bool {
+    match config_get(db, "maintenance_mode") {
+        .Some(v) => v == "on" || v == "true",
+        .None => false,
+    }
+}
+
+/// Record a VM lifecycle event (section 04).
+pub fn vm_event(mut db: Db, agent_id: str, event: str, detail: Option<str>, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let id = new_id(mut db)?
+    db.vm_events.push(VmEvent { id: id, agent_id: agent_id.clone(), event: event.clone(), detail: detail.clone(), duration_ms: .None, fc_memory_bytes: .None, created_at: now.clone() })
+}
+
+// ---- deletes: delete really deletes (section 14) ----
+
+/// Delete one agent and everything it owns, including its side of every
+/// gateway context: the shared per-context log and its dedupe records go
+/// with it (Riley's decision, schema.md open point 4). The other side keeps
+/// only its own session history.
+pub fn delete_agent(mut db: Db, agent_id: str) {
+    // Sessions and their messages first, collecting run IDs on the way.
+    let session_ids: Vec<str> = []
+    for s in db.sessions { if s.agent_id == agent_id { session_ids.push(s.id.clone()) } }
+    let run_ids: Vec<str> = []
+    for r in db.runs { if r.agent_id == agent_id { run_ids.push(r.id.clone()) } }
+    let context_ids: Vec<str> = []
+    for c in db.gw_contexts { if c.agent_a_id == agent_id || c.agent_b_id == agent_id { context_ids.push(c.context_id.clone()) } }
+
+    let i = db.messages.len()
+    while i > 0 { i -= 1; if session_ids.contains(db.messages[i].session_id) { let _ = try db.messages.remove(i) } }
+    let j = db.run_events.len()
+    while j > 0 { j -= 1; if run_ids.contains(db.run_events[j].run_id) { let _ = try db.run_events.remove(j) } }
+    let k = db.tool_calls.len()
+    while k > 0 { k -= 1; if run_ids.contains(db.tool_calls[k].run_id) { let _ = try db.tool_calls.remove(k) } }
+    let m = db.model_calls.len()
+    while m > 0 { m -= 1; if db.model_calls[m].agent_id == agent_id { let _ = try db.model_calls.remove(m) } }
+
+    let g = db.gw_log.len()
+    while g > 0 { g -= 1; if context_ids.contains(db.gw_log[g].context_id) { let _ = try db.gw_log.remove(g) } }
+    let d = db.gw_dedupe.len()
+    while d > 0 { d -= 1; if context_ids.contains(db.gw_dedupe[d].context_id) { let _ = try db.gw_dedupe.remove(d) } }
+    let o = db.gw_outbox.len()
+    while o > 0 { o -= 1; if context_ids.contains(db.gw_outbox[o].context_id) { let _ = try db.gw_outbox.remove(o) } }
+    let t = db.gw_tasks.len()
+    while t > 0 { t -= 1; if context_ids.contains(db.gw_tasks[t].context_id) { let _ = try db.gw_tasks.remove(t) } }
+    let p = db.gw_delivery.len()
+    while p > 0 { p -= 1; if context_ids.contains(db.gw_delivery[p].context_id) || db.gw_delivery[p].agent_id == agent_id { let _ = try db.gw_delivery.remove(p) } }
+    let a = db.gw_audit.len()
+    while a > 0 { a -= 1; if db.gw_audit[a].context_id is .Some(cid) && context_ids.contains(cid) { let _ = try db.gw_audit.remove(a) } }
+    let c = db.gw_contexts.len()
+    while c > 0 { c -= 1; if context_ids.contains(db.gw_contexts[c].context_id) { let _ = try db.gw_contexts.remove(c) } }
+
+    let r = db.conn_requests.len()
+    while r > 0 { r -= 1; if db.conn_requests[r].from_agent_id == agent_id || db.conn_requests[r].to_agent_id == agent_id { let _ = try db.conn_requests.remove(r) } }
+    let n = db.connections.len()
+    while n > 0 { n -= 1; if db.connections[n].agent_a_id == agent_id || db.connections[n].agent_b_id == agent_id { let _ = try db.connections.remove(n) } }
+    let b = db.conn_blocks.len()
+    while b > 0 { b -= 1; if db.conn_blocks[b].blocking_agent_id == agent_id || db.conn_blocks[b].blocked_agent_id == agent_id { let _ = try db.conn_blocks.remove(b) } }
+
+    let v = db.vm_events.len()
+    while v > 0 { v -= 1; if db.vm_events[v].agent_id == agent_id { let _ = try db.vm_events.remove(v) } }
+    let s = db.snapshots.len()
+    while s > 0 { s -= 1; if db.snapshots[s].agent_id == agent_id { let _ = try db.snapshots.remove(s) } }
+    let q = db.mcp_servers.len()
+    while q > 0 { q -= 1; if db.mcp_servers[q].agent_id == agent_id { let _ = try db.mcp_servers.remove(q) } }
+    let w = db.imported_skills.len()
+    while w > 0 { w -= 1; if db.imported_skills[w].agent_id == agent_id { let _ = try db.imported_skills.remove(w) } }
+    let h = db.host_grants.len()
+    while h > 0 { h -= 1; if db.host_grants[h].agent_id == agent_id { let _ = try db.host_grants.remove(h) } }
+    let l = db.loop_states.len()
+    while l > 0 { l -= 1; if db.loop_states[l].agent_id == agent_id { let _ = try db.loop_states.remove(l) } }
+    let u = db.runs.len()
+    while u > 0 { u -= 1; if db.runs[u].agent_id == agent_id { let _ = try db.runs.remove(u) } }
+    let x = db.sessions.len()
+    while x > 0 { x -= 1; if db.sessions[x].agent_id == agent_id { let _ = try db.sessions.remove(x) } }
+    let y = db.vms.len()
+    while y > 0 { y -= 1; if db.vms[y].agent_id == agent_id { let _ = try db.vms.remove(y) } }
+    let z = db.agents.len()
+    while z > 0 { z -= 1; if db.agents[z].id == agent_id { let _ = try db.agents.remove(z) } }
+}
+
+/// Delete an account: every agent it owns (with the full agent cascade),
+/// then its tokens, router key, redeemed invites, and the account row.
+pub fn delete_account(mut db: Db, account_id: str) {
+    let agent_ids: Vec<str> = []
+    for a in db.agents { if a.account_id == account_id { agent_ids.push(a.id.clone()) } }
+    for id in agent_ids { delete_agent(mut db, id) }
+    let t = db.device_tokens.len()
+    while t > 0 { t -= 1; if db.device_tokens[t].account_id == account_id { let _ = try db.device_tokens.remove(t) } }
+    let k = db.router_keys.len()
+    while k > 0 { k -= 1; if db.router_keys[k].account_id == account_id { let _ = try db.router_keys.remove(k) } }
+    let i = db.invites.len()
+    while i > 0 { i -= 1; if db.invites[i].redeemed_by_account_id is .Some(aid) && aid == account_id { let _ = try db.invites.remove(i) } }
+    let a = db.accounts.len()
+    while a > 0 { a -= 1; if db.accounts[a].id == account_id { let _ = try db.accounts.remove(a) } }
+}
+
+test "seeded flags are on" {
+    let db = Db.new("2026-12-30T00:00:00Z")
+    let acct = Account { id: "a1", username: "u", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: "2026-12-30T00:00:00Z" }
+    assert flag_on(db, acct, "cross_account_connections")
+    assert flag_on(db, acct, "browser_automation")
+    assert flag_on(db, acct, "host_deploy")
+    assert flag_on(db, acct, "some_future_flag")
+    assert !maintenance_on(db)
+}
+
+test "ids are unique" {
+    provide { std.sys.Random.Fixed } {
+        let db = Db.new("2026-12-30T00:00:00Z")
+        let a = new_id(mut db)?
+        let b = new_id(mut db)?
+        assert a != b
+        assert a.len() == 32
+    }
+}

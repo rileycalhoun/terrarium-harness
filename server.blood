@@ -1,0 +1,177 @@
+namespace harness
+
+// The HTTP transport: std.sys.Net only, one connection at a time, one
+// request per connection (the io example's recipe). It turns HTTP into
+// api.Request values and writes api.Response values back, pumps the
+// engine around each request so runs progress while clients poll, and
+// holds the events endpoint open as a real SSE stream.
+//
+// shortcut: single-threaded; a held-open event stream blocks other
+// requests on this one host process. Upgrade path: pkg/http (a fetched
+// external package) once it has been vetted and approved under Riley's
+// Blood-first rule, or a Poll-based loop like the kqueue example.
+
+/// Current time as an ISO 8601 string, from the Clock service.
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || hay.len() < needle.len() { return .None }
+    for i in 0..(hay.len() - needle.len() + 1) {
+        let ok = true
+        for j in 0..needle.len() { if hay[i + j] != needle[j] { ok = false } }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+/// Read one HTTP request off a connection. None means: not a request we
+/// can serve (oversized, malformed, or the peer went away).
+priv fn read_request(client: std.os.Fd) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    // Read until the header block is complete.
+    let head_end: Option<u64> = .None
+    while head_end is .None {
+        if buf.len() > 16384 { return .None }
+        let n = std.sys.Net.recv_upto(client, mut buf, 8192)?
+        if n == 0 { return .None }
+        head_end = find_bytes(buf.view_of(), std.bytes.of_str("\r\n\r\n"))
+    }
+    let .Some(he) = head_end else { return .None }
+    let head = buf.view_of()[0..he].to_str() catch { _ => return .None }
+    // Content-Length from the headers.
+    let content_length: u64 = 0
+    let lines = head.split("\r\n")
+    for line in lines {
+        let lower_line = lower(line.clone())
+        if lower_line.starts_with("content-length:") {
+            let v = line[15..].trim()
+            content_length = std.num.parse_u64(v) catch { _ => 0 }
+        }
+    }
+    if content_length > 1048576 { return .None }
+    // Read the body.
+    let body_start = he + 4
+    while buf.len() - body_start < content_length {
+        let n = std.sys.Net.recv_upto(client, mut buf, 8192)?
+        if n == 0 { break }
+    }
+    let body_bytes = if buf.len() - body_start >= content_length { buf.view_of()[body_start..body_start + content_length] } else { buf.view_of()[body_start..] }
+    let body = body_bytes.to_str() catch { _ => "" }
+    // Request line and headers.
+    if lines.is_empty() { return .None }
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .None }
+    let target = first[1]
+    let qpos = target.find("?") catch { _ => target.len() }
+    let (path, query) = if qpos >= target.len() { (target.clone(), "") } else { (target[0..qpos].clone(), target[qpos + 1..].clone()) }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { _ => continue }
+        headers.push(Header { name: lower(line[0..colon].trim()), value: line[colon + 1..].trim().clone() })
+    }
+    .Some(Request { method: first[0].clone(), path: path, query: query, headers: headers, body: body })
+}
+
+priv fn reason(status: u64) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 409 { return "Conflict" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 503 { return "Service Unavailable" }
+    "Internal Server Error"
+}
+
+priv fn write_response(client: std.os.Fd, resp: Response) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = "HTTP/1.1 ${resp.status} ${reason(resp.status)}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${resp.body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(head))?
+    if !resp.body.is_empty() { std.sys.Net.send(client, std.bytes.of_str(resp.body))? }
+}
+
+/// The events path's run ID, if this request targets it.
+priv fn events_run_id(req: Request) -> Option<str> {
+    let parts = req.path.split("/")
+    if parts.len() == 4 && parts[1] == "runs" && parts[3] == "events" && req.method == "GET" {
+        return .Some(parts[2].clone())
+    }
+    .None
+}
+
+/// Hold an events stream open: flush stored events as the engine emits
+/// them, heartbeat every 15 seconds, close after the terminal event has
+/// been flushed (contract: heartbeat and replay rules, section 11).
+priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: str, first: Response) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(client, std.bytes.of_str(head))
+    if !first.body.is_empty() { let _ = try std.sys.Net.send(client, std.bytes.of_str(first.body)) }
+    // The first response already carried every stored event; flush only
+    // newer ones from here. (Its Last-Event-ID was applied by handle().)
+    let sent = last_event_seq(core, run_id)
+    let timer = std.time.Timer.start()
+    let last_beat = std.time.Timer.elapsed_ms(timer)
+    loop {
+        let _ = try pump(mut core, now_iso())
+        // Flush whatever the engine stored since the last flush.
+        let .Some(ri) = run_idx(core.db, run_id) else { break }
+        let run = core.db.runs[ri].clone()
+        let body = events_body(core, run.clone(), sent)
+        if !body.is_empty() {
+            if (try std.sys.Net.send(client, std.bytes.of_str(body))) is .Err(_) { break }
+        }
+        sent = last_event_seq(core, run_id)
+        let state = run.state.clone()
+        if state == "completed" || state == "failed" || state == "stopped" || state == "interrupted" { break }
+        let now_ms = std.time.Timer.elapsed_ms(timer)
+        if now_ms - last_beat >= 15000 {
+            last_beat = now_ms
+            if (try std.sys.Net.send(client, std.bytes.of_str(": heartbeat\n\n"))) is .Err(_) { break }
+        }
+        std.time.sleep(std.time.millis(200))
+    }
+}
+
+/// Answer one connection, then close it.
+priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move client)
+    let req = read_request(client) catch { _ => return }
+    let .Some(request) = req else { return }
+    let _ = try pump(mut core, now_iso())
+    let resp = handle(mut core, request.clone(), now_iso()) catch {
+        _ => err_response(500, "internal", "internal error"),
+    }
+    if events_run_id(request.clone()) is .Some(rid) && resp.status == 200 && resp.content_type == "text/event-stream" {
+        // Only hold the stream open when the run is still live; a
+        // finished run's replay is a plain response.
+        let state = run_state(core, rid.clone())
+        if state == "queued" || state == "running" || state == "stopping" {
+            stream_events(mut core, client, request, rid, resp)
+            return
+        }
+    }
+    let _ = try write_response(client, resp)
+    let _ = try pump(mut core, now_iso())
+}
+
+/// Serve forever on `port`, one connection at a time.
+pub fn serve(mut core: Core, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    for _ in 0..std.u64.MAX {
+        let client = std.sys.Net.accept(listener)?
+        handle_conn(mut core, move client)
+    }
+}

@@ -239,6 +239,13 @@ pub extern "C" fn tb_password_verify(
         let Ok(parsed) = PasswordHash::new(stored_str) else {
             return TB_OK; // malformed stored hash: no match
         };
+        // Only bridge-minted argon2id strings are legitimate stored
+        // values (Security Auditor low note, PR #2 review): a stored
+        // string naming another algorithm (argon2d, argon2i) is no
+        // match, never computed as that algorithm.
+        if parsed.algorithm.as_str() != "argon2id" {
+            return TB_OK;
+        }
         // Ceilings before computing (design item 3): a corrupt or
         // hostile stored string must not make this process allocate or
         // run beyond them. Missing parameters fall back to the argon2

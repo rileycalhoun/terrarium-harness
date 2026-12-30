@@ -20,8 +20,13 @@ the VM lifecycle, and the agent-to-agent gateway.
   handling, delivery positions, audit log, and cross-account connections
   (30-day request expiry, blocks, the hard cut on removal).
 - `store.blood` — the persistence layer behind an internal interface.
-- `crypto.blood` — password hashing (argon2id from Blood std), token
-  hashing, cohort bucketing.
+- `crypto.blood` — the thin wrapper over the Rust bridge: password
+  hashing (argon2id, PHC format), token hashing, cohort bucketing. All
+  cryptography runs in the bridge, not Blood std (see `bridge/`).
+- `bridge/` — the Rust crypto bridge: a small static library with a
+  narrow C ABI (argon2id, BLAKE3, OS entropy), vetted and approved as
+  five crate cases. Its README carries the ABI, the build order, and
+  the audit conditions.
 - `stubs.blood` — the model-call and VM boundaries. No real model router
   or Firecracker integration yet; the stubs drive every state transition
   the API and statuses depend on.
@@ -41,11 +46,15 @@ transport-agnostic until then.
 ## Build and test
 
 ```sh
+cd bridge && cargo build --release && cargo test --release && cd ..
 blood test    # the contract test suites
 blood check
 blood lint
 blood build
 ```
+
+The bridge builds first: the Blood package links
+`bridge/target/release/libterrarium_bridge.a`.
 
 Run it locally with `PORT=8080 TERRARIUM_INVITE=<code> ./harness` after a
 build. Nothing here deploys anywhere yet.

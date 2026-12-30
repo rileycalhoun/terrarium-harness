@@ -6,13 +6,13 @@ namespace harness
 
 const ET0: str = "2026-12-30T10:00:00Z"
 
-priv fn emk_account(mut core: Core, name: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+priv fn emk_account(mut core: Core, name: str) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let id = new_id(mut core.db)?
     core.db.accounts.push(Account { id: id.clone(), username: name.clone(), password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: ET0 })
     id
 }
 
-priv fn epump_n(mut core: Core, n: u64) needs { std.sys.Random } fails { std.os.Errno } {
+priv fn epump_n(mut core: Core, n: u64) needs { harness.crypto.Bridge } fails { std.os.Errno } {
     for _ in 0..n { pump(mut core, ET0)? }
 }
 
@@ -22,7 +22,7 @@ priv fn erun_of(core: Core, agent_id: str) -> Run {
 }
 
 test "vm boot delay: waking, then working, then idle" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(ET0)
         let acct = emk_account(mut core, "a@example.com")?
         core.vm.boot_delay = 2
@@ -43,7 +43,7 @@ test "vm boot delay: waking, then working, then idle" {
 }
 
 test "vm boot failure: the run fails and the status says so" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(ET0)
         let acct = emk_account(mut core, "a@example.com")?
         core.vm.fail_boot = true
@@ -68,7 +68,7 @@ test "vm boot failure: the run fails and the status says so" {
 }
 
 test "the account concurrency limit spans agents" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(ET0)
         let acct = emk_account(mut core, "a@example.com")?
         let .Some(ai) = account_by_username_idx(core.db, "a@example.com") else { assert false }
@@ -89,7 +89,7 @@ test "the account concurrency limit spans agents" {
 }
 
 test "bash steps record tool calls, truncate, and spill" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(ET0)
         let acct = emk_account(mut core, "a@example.com")?
         let (agent, _) = hire_agent(mut core, acct, "rex", "helper", ET0)?
@@ -123,7 +123,7 @@ test "bash steps record tool calls, truncate, and spill" {
 }
 
 test "stop leaves a stopped status until the next run" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(ET0)
         let acct = emk_account(mut core, "a@example.com")?
         let (agent, _) = hire_agent(mut core, acct, "rex", "helper", ET0)?
@@ -144,7 +144,7 @@ test "stop leaves a stopped status until the next run" {
 }
 
 test "coalesced replay rebuilds the stream from the record" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(ET0)
         let acct = emk_account(mut core, "a@example.com")?
         let (agent, _) = hire_agent(mut core, acct, "rex", "helper", ET0)?

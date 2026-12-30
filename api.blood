@@ -99,7 +99,7 @@ priv fn ts_of(s: str) -> std.time.Timestamp {
 
 /// The account index behind a request's bearer token, if the token is
 /// known and not revoked.
-priv fn authenticate(core: Core, req: Request) -> Option<u64> {
+priv fn authenticate(core: Core, req: Request) -> Option<u64> needs { harness.crypto.Bridge } {
     let .Some(auth) = header(req, "authorization") else { return .None }
     if !auth.starts_with("Bearer ") { return .None }
     let token = auth[7..]
@@ -110,7 +110,7 @@ priv fn authenticate(core: Core, req: Request) -> Option<u64> {
 
 /// Issue a device token for an account; returns the plain token (only its
 /// hash is stored).
-priv fn issue_token(mut core: Core, account_id: str, label: Option<str>, push: Option<str>, now: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+priv fn issue_token(mut core: Core, account_id: str, label: Option<str>, push: Option<str>, now: str) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let token = harness.crypto.new_token()?
     let id = new_id(mut core.db)?
     core.db.device_tokens.push(DeviceToken { id: id, account_id: account_id.clone(), token_hash: harness.crypto.hash_hex(std.bytes.of_str(token.clone())), device_label: label.clone(), push_token: push.clone(), created_at: now.clone(), revoked_at: .None })
@@ -119,7 +119,7 @@ priv fn issue_token(mut core: Core, account_id: str, label: Option<str>, push: O
 
 /// Seed an invite code (operator action; the server seeds one from its
 /// environment at startup, tests seed their own).
-pub fn seed_invite(mut core: Core, code: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+pub fn seed_invite(mut core: Core, code: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
     if invite_idx(core.db, code) is .Some(_) { return }
     let id = new_id(mut core.db)?
     core.db.invites.push(Invite { id: id, code: code.clone(), created_at: now.clone(), redeemed_by_account_id: .None, redeemed_at: .None })
@@ -128,7 +128,7 @@ pub fn seed_invite(mut core: Core, code: str, now: str) needs { std.sys.Random }
 /// Change an account's password: rehash, and revoke every device token
 /// (section 20). There is no password-change endpoint in the contract's
 /// eleven; this is the core operation behind whatever surface drives it.
-pub fn change_password(mut core: Core, account_id: str, new_password: str, now: str) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+pub fn change_password(mut core: Core, account_id: str, new_password: str, now: str) -> bool needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let .Some(ai) = account_idx(core.db, account_id) else { return false }
     core.db.accounts[ai].password_hash = harness.crypto.hash_password(new_password)?
     for i in 0..core.db.device_tokens.len() {
@@ -141,7 +141,7 @@ pub fn change_password(mut core: Core, account_id: str, new_password: str, now: 
 
 /// The flags object for one account, as it rides in the agent list and
 /// the run-start response (client Recommendation 15).
-priv fn flags_json(core: Core, account: Account) -> str {
+priv fn flags_json(core: Core, account: Account) -> str needs { harness.crypto.Bridge } {
     let out = "{"
     let first = true
     for name in ["cross_account_connections", "browser_automation", "host_deploy"] {
@@ -241,7 +241,7 @@ pub fn events_body(core: Core, run: Run, after: u64) -> str {
 
 /// Handle one request. The version gate comes first (the block is total,
 /// login included), then the request-size cap, then routing and auth.
-pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     if config_get(core.db, "min_app_version") is .Some(min) {
         let v = header(req, "x-app-version") ?? "0"
         if version_below(v, min) {
@@ -288,7 +288,7 @@ pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { std.sy
     err_response(404, "not_found", "not found")
 }
 
-priv fn signup(mut core: Core, req: Request, now: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+priv fn signup(mut core: Core, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let body = std.json.decode<SignupBody>(req.body) catch { _ => return err_response(400, "invalid", "body is not valid JSON") }
     if body.invite_code.is_empty() { return err_response(400, "invalid", "invite_code is required") }
     if body.email.is_empty() { return err_response(400, "invalid", "email is required") }
@@ -305,7 +305,7 @@ priv fn signup(mut core: Core, req: Request, now: str) -> Response needs { std.s
     ok_response(201, "{\"account_id\":\"${esc(account_id)}\",\"device_token\":\"${esc(token)}\"}")
 }
 
-priv fn login(mut core: Core, req: Request, now: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+priv fn login(mut core: Core, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let body = std.json.decode<LoginBody>(req.body) catch { _ => return err_response(400, "invalid", "body is not valid JSON") }
     let .Some(ai) = account_by_username_idx(core.db, body.email.clone()) else { return err_response(401, "unauthorized", "invalid email or password") }
     if !harness.crypto.verify_password(body.password.clone(), core.db.accounts[ai].password_hash.clone()) {
@@ -318,7 +318,7 @@ priv fn login(mut core: Core, req: Request, now: str) -> Response needs { std.sy
     ok_response(200, "{\"device_token\":\"${esc(token)}\"}")
 }
 
-priv fn list_agents(core: Core, account: Account, req: Request) -> Response {
+priv fn list_agents(core: Core, account: Account, req: Request) -> Response needs { harness.crypto.Bridge } {
     let mine: Vec<Agent> = []
     for a in core.db.agents { if a.account_id == account.id { mine.push(a.clone()) } }
     let start: u64 = 0
@@ -339,7 +339,7 @@ priv fn list_agents(core: Core, account: Account, req: Request) -> Response {
     ok_response(200, out)
 }
 
-priv fn hire(mut core: Core, account: Account, req: Request, now: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+priv fn hire(mut core: Core, account: Account, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let body = std.json.decode<HireBody>(req.body) catch { _ => return err_response(400, "invalid", "body is not valid JSON") }
     if body.name.is_empty() { return err_response(400, "invalid", "name is required") }
     let role = if !body.role.is_empty() { body.role.clone() } else { body.profile_template.clone() }
@@ -393,7 +393,7 @@ priv fn list_messages(core: Core, account: Account, agent_id: str, req: Request)
     ok_response(200, out)
 }
 
-priv fn send_message(mut core: Core, account: Account, agent_id: str, req: Request, now: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+priv fn send_message(mut core: Core, account: Account, agent_id: str, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let .Some(agent) = owned_agent(core, account, agent_id.clone()) else { return err_response(404, "not_found", "not found") }
     let _ = agent
     if maintenance_on(core.db) { return err_response(503, "maintenance", "maintenance is on: new runs are paused, history is still readable") }

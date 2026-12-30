@@ -5,13 +5,13 @@ namespace harness
 
 const GT0: str = "2026-12-30T10:00:00Z"
 
-priv fn gmk_account(mut core: Core, name: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+priv fn gmk_account(mut core: Core, name: str) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let id = new_id(mut core.db)?
     core.db.accounts.push(Account { id: id.clone(), username: name.clone(), password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: GT0 })
     id
 }
 
-priv fn gpump_n(mut core: Core, n: u64) needs { std.sys.Random } fails { std.os.Errno } {
+priv fn gpump_n(mut core: Core, n: u64) needs { harness.crypto.Bridge } fails { std.os.Errno } {
     for _ in 0..n { pump(mut core, GT0)? }
 }
 
@@ -25,14 +25,14 @@ priv fn gsession(core: Core, agent_id: str) -> str {
     core.db.sessions[si].id.clone()
 }
 
-priv fn gconnect(mut core: Core, from_agent: str, to_agent: str) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+priv fn gconnect(mut core: Core, from_agent: str, to_agent: str) -> bool needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let req = conn_request(mut core, from_agent, to_agent, .None, GT0)?
     let .Some(rid) = req else { return false }
     conn_accept(mut core, rid, GT0)?
 }
 
 test "same-account task flow: send, deliver, run, result" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -64,7 +64,7 @@ test "same-account task flow: send, deliver, run, result" {
 }
 
 test "gateway authentication and scoping come first" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -85,7 +85,7 @@ test "gateway authentication and scoping come first" {
 }
 
 test "dedupe: same body is a duplicate, different body is rejected" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -107,7 +107,7 @@ test "dedupe: same body is a duplicate, different body is rejected" {
 }
 
 test "cross-account needs a connection; requests expire in 30 days" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct_a = gmk_account(mut core, "a@example.com")?
         let acct_b = gmk_account(mut core, "b@example.com")?
@@ -137,7 +137,7 @@ test "cross-account needs a connection; requests expire in 30 days" {
 }
 
 test "blocks are silent and stop requests and sends" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct_a = gmk_account(mut core, "a@example.com")?
         let acct_b = gmk_account(mut core, "b@example.com")?
@@ -157,7 +157,7 @@ test "blocks are silent and stop requests and sends" {
 }
 
 test "supersede before the run starts: the task never runs" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -180,7 +180,7 @@ test "supersede before the run starts: the task never runs" {
 }
 
 test "supersede mid-work stops the run; completed work is marked" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -206,7 +206,7 @@ test "supersede mid-work stops the run; completed work is marked" {
 }
 
 test "supersede needs the original sender, in the same context" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -221,7 +221,7 @@ test "supersede needs the original sender, in the same context" {
 }
 
 test "the atomic start checkpoint stops a run before its next command" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -250,7 +250,7 @@ test "the atomic start checkpoint stops a run before its next command" {
 }
 
 test "plain cancel: submitted, working, not yours, finished" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct = gmk_account(mut core, "a@example.com")?
         let (a1, tok1) = hire_agent(mut core, acct.clone(), "one", "helper", GT0)?
@@ -274,7 +274,7 @@ test "plain cancel: submitted, working, not yours, finished" {
 }
 
 test "removing a connection is a hard cut" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct_a = gmk_account(mut core, "a@example.com")?
         let acct_b = gmk_account(mut core, "b@example.com")?
@@ -300,7 +300,7 @@ test "removing a connection is a hard cut" {
 }
 
 test "the flag is decided at accept time, not re-decided mid-flight" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct_a = gmk_account(mut core, "a@example.com")?
         let acct_b = gmk_account(mut core, "b@example.com")?
@@ -319,7 +319,7 @@ test "the flag is decided at accept time, not re-decided mid-flight" {
 }
 
 test "deleting an agent takes the shared gateway log with it" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct_a = gmk_account(mut core, "a@example.com")?
         let acct_b = gmk_account(mut core, "b@example.com")?
@@ -351,7 +351,7 @@ test "deleting an agent takes the shared gateway log with it" {
 }
 
 test "cross-account bodies over 1 MB are rejected" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = Core.new(GT0)
         let acct_a = gmk_account(mut core, "a@example.com")?
         let acct_b = gmk_account(mut core, "b@example.com")?

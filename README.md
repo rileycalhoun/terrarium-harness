@@ -54,10 +54,12 @@ build. Nothing here deploys anywhere yet.
 
 All changes land through pull requests; `main` is protected and merges
 come only through PRs. CI (`.github/workflows/ci.yml`) runs the full
-verification above on every PR. One gap is known and deliberate: the
-pinned Blood toolchain is not yet published anywhere CI may fetch it
-from under the project's vetting rule, so on a stock GitHub-hosted
-runner CI stops at the toolchain step with a clear error. On any runner
-carrying the managed toolchain, the same workflow runs the whole suite.
-Until the toolchain is publishable, the local gate is the verification
-of record and PRs state its results.
+verification above on every PR and is a required check. CI installs the
+Blood toolchain pinned in this repo's `blood-version` file from the
+upstream Blood project's release archive (anomalyco/blood), verified
+against the SHA-256 sums published in the same release. The daily
+toolchain watch moves that pin only after a new version passes
+verification against the Oxide tests and this repo's tests; CI follows
+the pin. In CI the lint step fails only on error-severity findings; the
+advisory backlog (warnings and advice, currently zero errors) is
+reported in the step log.

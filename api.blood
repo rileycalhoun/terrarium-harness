@@ -53,6 +53,23 @@ priv struct SendBody {
     client_key: str = ""
 }
 
+@derive(std.Json)
+priv struct PasswordBody {
+    current_password: str = ""
+    new_password: str = ""
+}
+
+@derive(std.Json)
+priv struct DeleteAccountBody {
+    password: str = ""
+    account_name: str = ""
+}
+
+@derive(std.Json)
+priv struct DeleteAgentBody {
+    confirm_name: str = ""
+}
+
 /// A header's value, by lowercase name (the server lowercases names;
 /// the common capitalised forms are accepted too).
 pub fn header(req: Request, name: str) -> Option<str> {
@@ -132,8 +149,8 @@ pub fn seed_invite(mut core: Core, code: str, now: str) needs { harness.crypto.B
 }
 
 /// Change an account's password: rehash, and revoke every device token
-/// (section 20). There is no password-change endpoint in the contract's
-/// eleven; this is the core operation behind whatever surface drives it.
+/// (section 20). The core operation behind POST /accounts/password
+/// (contract amendment, 2026-12-30).
 pub fn change_password(mut core: Core, account_id: str, new_password: str, now: str) -> bool needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let .Some(ai) = account_idx(core.db, account_id) else { return false }
     core.db.accounts[ai].password_hash = harness.crypto.hash_password(new_password)?
@@ -183,14 +200,7 @@ priv fn agent_row_json(core: Core, agent: Agent, now: str) -> str {
             }
         }
     }
-    for r in core.db.runs {
-        if r.agent_id == agent.id && r.state == "failed" {
-            needs_you = match session.needs_you_dismissed_at {
-                .Some(d) => ts_of(r.ended_at ?? r.created_at.clone()) > ts_of(d),
-                .None => true,
-            }
-        }
-    }
+    needs_you = needs_you_outstanding(core, agent.id.clone())
     "{\"id\":\"${esc(agent.id)}\",\"name\":\"${esc(agent.name)}\",\"role\":\"${esc(agent.role_prompt)}\",\"status\":\"$status\",\"preview\":\"${esc(preview)}\",\"last_activity_at\":\"${esc(last_at)}\",\"unread\":$unread,\"needs_you\":$needs_you}"
 }
 
@@ -272,6 +282,16 @@ pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harnes
             }
             return ok_response(200, "{}")
         }
+        if parts.len() == 3 && parts[2] == "password" && req.method == "POST" {
+            let .Some(ai) = authenticate(core, req) else { return err_response(401, "unauthorized", "log in again") }
+            let account = core.db.accounts[ai].clone()
+            return change_password_api(mut core, account, req, now)?
+        }
+        if parts.len() == 3 && parts[2] == "me" && req.method == "DELETE" {
+            let .Some(ai) = authenticate(core, req) else { return err_response(401, "unauthorized", "log in again") }
+            let account = core.db.accounts[ai].clone()
+            return delete_account_api(mut core, account, req)
+        }
         return err_response(404, "not_found", "not found")
     }
     // Everything below needs a valid device token.
@@ -280,8 +300,8 @@ pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harnes
     if parts.len() >= 2 && parts[1] == "agents" {
         if parts.len() == 2 && req.method == "GET" { return list_agents(core, account, req) }
         if parts.len() == 2 && req.method == "POST" { return hire(mut core, account, req, now)? }
-        if parts.len() == 3 && req.method == "DELETE" { return delete_agent_api(mut core, account, parts[2]) }
-        if parts.len() == 4 && parts[3] == "messages" && req.method == "GET" { return list_messages(core, account, parts[2], req) }
+        if parts.len() == 3 && req.method == "DELETE" { return delete_agent_api(mut core, account, parts[2], req) }
+        if parts.len() == 4 && parts[3] == "messages" && req.method == "GET" { return list_messages(mut core, account, parts[2], req, now) }
         if parts.len() == 4 && parts[3] == "messages" && req.method == "POST" { return send_message(mut core, account, parts[2], req, now)? }
         if parts.len() == 4 && parts[3] == "connection-requests" && req.method == "GET" { return list_conn_requests(mut core, account, parts[2], req, now) }
         if parts.len() == 6 && parts[3] == "connection-requests" && parts[5] == "accept" && req.method == "POST" { return accept_conn_request(mut core, account, parts[2], parts[4], now)? }
@@ -333,6 +353,41 @@ priv fn login(mut core: Core, req: Request, now: str) -> Response needs { harnes
     ok_response(200, "{\"device_token\":\"${esc(token)}\"}")
 }
 
+// ---- Account lifecycle endpoints (contract amendment, 2026-12-30) ----
+
+/// POST /accounts/password: verify the current password, then the
+/// change_password core rehashes and revokes every device token,
+/// including the caller's (section 20). A wrong current password is a
+/// credential failure, not a session end: the token stays valid.
+priv fn change_password_api(mut core: Core, account: Account, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    let body = std.json.decode<PasswordBody>(req.body) catch { _ => return err_response(400, "invalid", "body is not valid JSON") }
+    if body.current_password.is_empty() { return err_response(400, "invalid", "current_password is required") }
+    if body.new_password.is_empty() { return err_response(400, "invalid", "new_password is required") }
+    if !harness.crypto.verify_password(body.current_password.clone(), account.password_hash.clone()) {
+        return err_response(401, "unauthorized", "invalid current password")
+    }
+    let _ = change_password(mut core, account.id.clone(), body.new_password.clone(), now)?
+    ok_response(200, "{\"password_changed\":true}")
+}
+
+/// DELETE /accounts/me: section 36's safeguard on the wire (password
+/// re-entered, account name typed). The typed name is compared against
+/// the account's email, its sign-in identifier (amendment). Password
+/// first, then the name; either failure deletes nothing.
+priv fn delete_account_api(mut core: Core, account: Account, req: Request) -> Response needs { harness.crypto.Bridge } {
+    let body = std.json.decode<DeleteAccountBody>(req.body) catch { _ => return err_response(400, "invalid", "body is not valid JSON") }
+    if body.password.is_empty() { return err_response(400, "invalid", "password is required") }
+    if body.account_name.is_empty() { return err_response(400, "invalid", "account_name is required") }
+    if !harness.crypto.verify_password(body.password.clone(), account.password_hash.clone()) {
+        return err_response(401, "unauthorized", "invalid password")
+    }
+    if body.account_name != account.username {
+        return err_response(400, "invalid", "account name does not match")
+    }
+    delete_account(mut core.db, account.id.clone())
+    ok_response(200, "{\"deleted\":true}")
+}
+
 priv fn list_agents(core: Core, account: Account, req: Request) -> Response needs { harness.crypto.Bridge } {
     let mine: Vec<Agent> = []
     for a in core.db.agents { if a.account_id == account.id { mine.push(a.clone()) } }
@@ -367,9 +422,16 @@ priv fn hire(mut core: Core, account: Account, req: Request, now: str) -> Respon
     ok_response(201, agent_row_json(core, core.db.agents[gi].clone(), now))
 }
 
-priv fn delete_agent_api(mut core: Core, account: Account, agent_id: str) -> Response {
+priv fn delete_agent_api(mut core: Core, account: Account, agent_id: str, req: Request) -> Response {
     let .Some(gi) = agent_idx(core.db, agent_id) else { return err_response(404, "not_found", "not found") }
     if core.db.agents[gi].account_id != account.id { return err_response(404, "not_found", "not found") }
+    // Section 36's safeguard, restored by the 2026-12-30 amendment:
+    // ownership resolved above, so the typed-name check never runs
+    // against another account's agent.
+    let body = std.json.decode<DeleteAgentBody>(req.body) catch { _ => return err_response(400, "invalid", "type the agent's name to confirm") }
+    if body.confirm_name != core.db.agents[gi].name {
+        return err_response(400, "invalid", "type the agent's name to confirm")
+    }
     delete_agent(mut core.db, agent_id)
     ok_response(200, "{}")
 }
@@ -615,9 +677,13 @@ priv fn unblock_api(mut core: Core, account: Account, agent_id: str, block_id: s
     ok_response(200, "{\"unblocked\":true}")
 }
 
-priv fn list_messages(core: Core, account: Account, agent_id: str, req: Request) -> Response {
+priv fn list_messages(mut core: Core, account: Account, agent_id: str, req: Request, now: str) -> Response {
     let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
     let .Some(si) = session_by_agent_idx(core.db, agent.id.clone()) else { return err_response(404, "not_found", "not found") }
+    // Reading the history is the user opening the chat (section 34):
+    // it writes the read marker the agent list's unread signal reads.
+    // The server's normal commit point persists it.
+    core.db.sessions[si].last_read_at = .Some(now.clone())
     let session_id = core.db.sessions[si].id.clone()
     let before: u64 = match query_param(req.query, "cursor") {
         .Some(cur) => std.num.parse_u64(cur) catch { _ => 0 },
@@ -643,6 +709,29 @@ priv fn list_messages(core: Core, account: Account, agent_id: str, req: Request)
     ok_response(200, out)
 }
 
+/// Whether a failed run is currently waiting on the user in this
+/// agent's session: the agent list's needs-you derivation, shared
+/// with the dismissal write in send_message.
+priv fn needs_you_outstanding(core: Core, agent_id: str) -> bool {
+    let .Some(si) = session_by_agent_idx(core.db, agent_id) else { return false }
+    let dismissed = core.db.sessions[si].needs_you_dismissed_at.clone()
+    for r in core.db.runs {
+        if r.agent_id != agent_id || r.state != "failed" { continue }
+        let outstanding = match dismissed {
+            .Some(d) => ts_of(r.ended_at ?? r.created_at.clone()) > ts_of(d),
+            .None => true,
+        }
+        if outstanding { return true }
+    }
+    false
+}
+
+/// Write the needs-you dismissal marker for an agent's session.
+priv fn dismiss_needs_you(mut core: Core, agent_id: str, now: str) {
+    let .Some(si) = session_by_agent_idx(core.db, agent_id) else { return }
+    core.db.sessions[si].needs_you_dismissed_at = .Some(now.clone())
+}
+
 priv fn send_message(mut core: Core, account: Account, agent_id: str, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let .Some(agent) = owned_agent(core, account, agent_id.clone()) else { return err_response(404, "not_found", "not found") }
     let _ = agent
@@ -652,7 +741,16 @@ priv fn send_message(mut core: Core, account: Account, agent_id: str, req: Reque
     if body.text.len() > 32768 { return err_response(400, "invalid", "text is over the 32 KB limit") }
     if body.client_key.is_empty() { return err_response(400, "invalid", "client_key is required") }
     let flags = flags_json(core, account.clone())
-    match send_user_message(mut core, agent_id, body.text.clone(), body.client_key.clone(), now)? {
+    // A user message in the session is the answer section 34 clears
+    // the needs-you signal on, so an accepted send dismisses it. The
+    // check runs before the send: a failure this send itself produces
+    // (the one-retry rule can finish it inside the send) is never
+    // pre-dismissed. (The dismiss path has no endpoint yet; when it
+    // lands it writes the same column.)
+    let had_failure = needs_you_outstanding(core, agent_id.clone())
+    let outcome = send_user_message(mut core, agent_id.clone(), body.text.clone(), body.client_key.clone(), now)?
+    if had_failure && !(outcome is .Conflict) { dismiss_needs_you(mut core, agent_id, now) }
+    match outcome {
         .Started { run_id } => ok_response(200, "{\"run_id\":\"${esc(run_id)}\",\"status\":\"started\",\"flags\":$flags}"),
         .Queued { run_id, position } => ok_response(200, "{\"run_id\":\"${esc(run_id)}\",\"status\":\"queued\",\"queue_position\":$position,\"flags\":$flags}"),
         .Conflict => err_response(409, "conflict", "client_key was already used with a different message"),

@@ -574,6 +574,21 @@ pub fn block_idx(db: Db, blocking: str, blocked: str) -> Option<u64> {
     .None
 }
 
+pub fn conn_request_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.conn_requests.len() { if db.conn_requests[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn connection_by_id_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.connections.len() { if db.connections[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn block_by_id_idx(db: Db, id: str) -> Option<u64> {
+    for i in 0..db.conn_blocks.len() { if db.conn_blocks[i].id == id { return .Some(i) } }
+    .None
+}
+
 pub fn pending_request_idx(db: Db, from_agent: str, to_agent: str) -> Option<u64> {
     for i in 0..db.conn_requests.len() {
         let r = db.conn_requests[i]

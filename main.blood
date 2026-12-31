@@ -12,7 +12,7 @@ namespace harness
 /// SQLite store file. The bridge creates its directory 0700 and the
 /// file 0600 and refuses wider permissions; a store that cannot open
 /// is a hard startup failure, never a fallback to memory.
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
   provide { harness.crypto.Bridge, harness.StoreBridge } {
     try {
         let port_text = std.sys.Env.var("PORT") ?? "8080"
@@ -21,8 +21,10 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
         let db_path = std.sys.Env.var("TERRARIUM_DB_PATH") ?? "data/harness.db"
         let core = Core.new(now_iso())
         core.db = open_db(db_path, now_iso())?
+        reconcile_restart(mut core, now_iso())
         seed_invite(mut core, invite, now_iso())?
         persist_db(core.db)?
+        startup_backup(mut core, db_path, now_iso())
         std.sys.Stdio.write_out("terrarium harness on port $port (invite code: $invite)\n")?
         serve(mut core, port)?
         0

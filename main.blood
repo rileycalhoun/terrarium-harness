@@ -16,6 +16,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
         let db_path = std.sys.Env.var("TERRARIUM_DB_PATH") ?? "data/harness.db"
         let core = Core.new(now_iso())
         core.db = open_db(db_path, now_iso())?
+        reconcile_restart(mut core, now_iso())
         seed_invite(mut core, invite, now_iso())?
         persist_db(core.db)?
         std.sys.Stdio.write_out("terrarium harness on port $port (invite code: $invite)\n")?

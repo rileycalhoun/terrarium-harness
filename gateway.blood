@@ -90,20 +90,29 @@ pub fn gw_send(mut core: Core, sender_token: str, sender_id: str, receiver_id: s
         let allowed = connection_idx(core.db, sender_id, receiver_id) is .Some(_) && !is_blocked(core.db, receiver_id, sender_id)
         let .Some(sai) = account_idx(core.db, sender.account_id.clone()) else { return .Rejected { reason: "not allowlisted" } }
         let .Some(rai) = account_idx(core.db, receiver.account_id.clone()) else { return .Rejected { reason: "not allowlisted" } }
-        // The flag gate (sections 11, 32): a send made on behalf of a
-        // run — the sender agent has an active run — is decided by that
-        // run's run-start snapshot, for both accounts: the decision is
-        // taken once at run start and not re-decided mid-flight, the
-        // same principle as the accept-time rule for tasks. A send with
-        // no run behind it reads both accounts' live flags.
-        let live_ok = flag_on(core.db, core.db.accounts[sai], "cross_account_connections") && flag_on(core.db, core.db.accounts[rai], "cross_account_connections")
-        let flags_ok = match active_run_of(core.db, sender_id) {
+        // The flag gate (sections 11, 32): the sender side of a send
+        // made on behalf of a run — the sender agent has an active
+        // run — is decided by that run's run-start snapshot, taken
+        // once and not re-decided mid-flight. The receiver side is a
+        // live check of the receiver account's own effective value at
+        // accept: the snapshot holds the sender account's values, the
+        // receiver's effective value is a separate fact (staged
+        // rollout resolves the flag per account, so the two routinely
+        // differ), and the receiver has no run in flight at accept
+        // time, so nothing is re-decided for it. A send with no run
+        // behind it reads the sender's live value too. (QA review of
+        // PR #9: an earlier version let the sender's snapshot decide
+        // both sides, which would have let a rolled-out account send
+        // into an account that has not been rolled out.)
+        let sender_live = flag_on(core.db, core.db.accounts[sai], "cross_account_connections")
+        let sender_ok = match active_run_of(core.db, sender_id) {
             .Some(rid) => match core.run_flags.get_cloned(rid) {
                 .Some(snap) => snap.cross_account_connections,
-                .None => live_ok,
+                .None => sender_live,
             },
-            .None => live_ok,
+            .None => sender_live,
         }
+        let flags_ok = sender_ok && flag_on(core.db, core.db.accounts[rai], "cross_account_connections")
         if !allowed || !flags_ok {
             let tid = new_id(mut core.db)?
             core.db.gw_tasks.push(GwTask { task_id: tid.clone(), context_id: ctx_id.clone(), sender_agent_id: sender_id.clone(), receiver_agent_id: receiver_id.clone(), state: "rejected", rejection_reason: .Some("not allowlisted"), run_id: .None, started_as_of_seq: .None, completed_under_superseded: false, result: .None, created_at: now.clone(), updated_at: now.clone() })

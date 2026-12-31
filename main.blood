@@ -37,7 +37,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
         reconcile_restart(mut core, now_iso())
         let seeded = !invite.is_empty()
         if seeded { seed_invite(mut core, invite, now_iso())? }
-        persist_db(core.db)?
+        persist_db(mut core.db)?
         startup_backup(mut core, db_path, now_iso())
         let invite_note = if seeded { "invite seeded from TERRARIUM_INVITE" } else { "no invite seeded, TERRARIUM_INVITE unset" }
         std.sys.Stdio.write_out("terrarium harness on $bind_text:$port ($invite_note)\n")?

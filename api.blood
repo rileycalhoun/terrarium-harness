@@ -53,6 +53,23 @@ priv struct SendBody {
     client_key: str = ""
 }
 
+@derive(std.Json)
+priv struct PasswordBody {
+    current_password: str = ""
+    new_password: str = ""
+}
+
+@derive(std.Json)
+priv struct DeleteAccountBody {
+    password: str = ""
+    account_name: str = ""
+}
+
+@derive(std.Json)
+priv struct DeleteAgentBody {
+    confirm_name: str = ""
+}
+
 /// A header's value, by lowercase name (the server lowercases names;
 /// the common capitalised forms are accepted too).
 pub fn header(req: Request, name: str) -> Option<str> {
@@ -126,8 +143,8 @@ pub fn seed_invite(mut core: Core, code: str, now: str) needs { harness.crypto.B
 }
 
 /// Change an account's password: rehash, and revoke every device token
-/// (section 20). There is no password-change endpoint in the contract's
-/// eleven; this is the core operation behind whatever surface drives it.
+/// (section 20). The core operation behind POST /accounts/password
+/// (contract amendment, 2026-12-30).
 pub fn change_password(mut core: Core, account_id: str, new_password: str, now: str) -> bool needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let .Some(ai) = account_idx(core.db, account_id) else { return false }
     core.db.accounts[ai].password_hash = harness.crypto.hash_password(new_password)?
@@ -266,6 +283,16 @@ pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harnes
             }
             return ok_response(200, "{}")
         }
+        if parts.len() == 3 && parts[2] == "password" && req.method == "POST" {
+            let .Some(ai) = authenticate(core, req) else { return err_response(401, "unauthorized", "log in again") }
+            let account = core.db.accounts[ai].clone()
+            return change_password_api(mut core, account, req, now)?
+        }
+        if parts.len() == 3 && parts[2] == "me" && req.method == "DELETE" {
+            let .Some(ai) = authenticate(core, req) else { return err_response(401, "unauthorized", "log in again") }
+            let account = core.db.accounts[ai].clone()
+            return delete_account_api(mut core, account, req)
+        }
         return err_response(404, "not_found", "not found")
     }
     // Everything below needs a valid device token.
@@ -274,7 +301,7 @@ pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harnes
     if parts.len() >= 2 && parts[1] == "agents" {
         if parts.len() == 2 && req.method == "GET" { return list_agents(core, account, req) }
         if parts.len() == 2 && req.method == "POST" { return hire(mut core, account, req, now)? }
-        if parts.len() == 3 && req.method == "DELETE" { return delete_agent_api(mut core, account, parts[2]) }
+        if parts.len() == 3 && req.method == "DELETE" { return delete_agent_api(mut core, account, parts[2], req) }
         if parts.len() == 4 && parts[3] == "messages" && req.method == "GET" { return list_messages(core, account, parts[2], req) }
         if parts.len() == 4 && parts[3] == "messages" && req.method == "POST" { return send_message(mut core, account, parts[2], req, now)? }
         if parts.len() == 4 && parts[3] == "connection-requests" && req.method == "GET" { return list_conn_requests(mut core, account, parts[2], req, now) }
@@ -327,6 +354,41 @@ priv fn login(mut core: Core, req: Request, now: str) -> Response needs { harnes
     ok_response(200, "{\"device_token\":\"${esc(token)}\"}")
 }
 
+// ---- Account lifecycle endpoints (contract amendment, 2026-12-30) ----
+
+/// POST /accounts/password: verify the current password, then the
+/// change_password core rehashes and revokes every device token,
+/// including the caller's (section 20). A wrong current password is a
+/// credential failure, not a session end: the token stays valid.
+priv fn change_password_api(mut core: Core, account: Account, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    let body = std.json.decode<PasswordBody>(req.body) catch { _ => return err_response(400, "invalid", "body is not valid JSON") }
+    if body.current_password.is_empty() { return err_response(400, "invalid", "current_password is required") }
+    if body.new_password.is_empty() { return err_response(400, "invalid", "new_password is required") }
+    if !harness.crypto.verify_password(body.current_password.clone(), account.password_hash.clone()) {
+        return err_response(401, "unauthorized", "invalid current password")
+    }
+    let _ = change_password(mut core, account.id.clone(), body.new_password.clone(), now)?
+    ok_response(200, "{\"password_changed\":true}")
+}
+
+/// DELETE /accounts/me: section 36's safeguard on the wire (password
+/// re-entered, account name typed). The typed name is compared against
+/// the account's email, its sign-in identifier (amendment). Password
+/// first, then the name; either failure deletes nothing.
+priv fn delete_account_api(mut core: Core, account: Account, req: Request) -> Response needs { harness.crypto.Bridge } {
+    let body = std.json.decode<DeleteAccountBody>(req.body) catch { _ => return err_response(400, "invalid", "body is not valid JSON") }
+    if body.password.is_empty() { return err_response(400, "invalid", "password is required") }
+    if body.account_name.is_empty() { return err_response(400, "invalid", "account_name is required") }
+    if !harness.crypto.verify_password(body.password.clone(), account.password_hash.clone()) {
+        return err_response(401, "unauthorized", "invalid password")
+    }
+    if body.account_name != account.username {
+        return err_response(400, "invalid", "account name does not match")
+    }
+    delete_account(mut core.db, account.id.clone())
+    ok_response(200, "{\"deleted\":true}")
+}
+
 priv fn list_agents(core: Core, account: Account, req: Request) -> Response needs { harness.crypto.Bridge } {
     let mine: Vec<Agent> = []
     for a in core.db.agents { if a.account_id == account.id { mine.push(a.clone()) } }
@@ -361,9 +423,16 @@ priv fn hire(mut core: Core, account: Account, req: Request, now: str) -> Respon
     ok_response(201, agent_row_json(core, core.db.agents[gi].clone(), now))
 }
 
-priv fn delete_agent_api(mut core: Core, account: Account, agent_id: str) -> Response {
+priv fn delete_agent_api(mut core: Core, account: Account, agent_id: str, req: Request) -> Response {
     let .Some(gi) = agent_idx(core.db, agent_id) else { return err_response(404, "not_found", "not found") }
     if core.db.agents[gi].account_id != account.id { return err_response(404, "not_found", "not found") }
+    // Section 36's safeguard, restored by the 2026-12-30 amendment:
+    // ownership resolved above, so the typed-name check never runs
+    // against another account's agent.
+    let body = std.json.decode<DeleteAgentBody>(req.body) catch { _ => return err_response(400, "invalid", "type the agent's name to confirm") }
+    if body.confirm_name != core.db.agents[gi].name {
+        return err_response(400, "invalid", "type the agent's name to confirm")
+    }
     delete_agent(mut core.db, agent_id)
     ok_response(200, "{}")
 }

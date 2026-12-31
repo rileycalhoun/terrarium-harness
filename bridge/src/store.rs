@@ -193,6 +193,12 @@ fn decode_key(def: &TableDef, bytes: &[u8]) -> Result<Vec<Value>, i32> {
     let mut pos = 0usize;
     let mut vals = Vec::with_capacity(def.pk.len());
     for &i in def.pk {
+        // A primary-key column is never null; a null tag in a key is
+        // a malformed key, not a key that matches nothing (WHERE col
+        // = NULL would silently delete zero rows and report success).
+        if bytes.get(pos) == Some(&0) {
+            return Err(TB_ERR_INVALID);
+        }
         vals.push(decode_field(bytes, &mut pos, &def.cols[i].1)?);
     }
     if pos != bytes.len() {
@@ -1265,6 +1271,10 @@ mod tests {
         t(&mut long, "a1");
         long.push(0);
         assert_eq!(delete(h, accounts, &long), TB_ERR_INVALID);
+        // A null tag in a key field: primary keys are never null, so
+        // this is a malformed key, not a silent no-match.
+        let null_key = vec![0u8];
+        assert_eq!(delete(h, accounts, &null_key), TB_ERR_INVALID);
         // Unknown table.
         assert_eq!(delete(h, 10_000, &key), TB_ERR_INVALID);
         assert_eq!(count(h, accounts), 1);

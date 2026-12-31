@@ -399,6 +399,11 @@ priv struct PageRow {
 /// Page a newest-first list of rows in the contract's cursor convention:
 /// 50 per page, next_cursor is the page's last row id.
 priv fn page_json(key: str, rows: Vec<PageRow>, cursor: Option<str>) -> str {
+    // Chosen behaviour (QA low observation, PR #3 review): an unknown
+    // cursor — for example one naming a row that has since expired or
+    // been removed — restarts at the first page rather than returning
+    // an empty page. Harmless for the app's list screens and
+    // self-consistent across all three connection lists.
     let start: u64 = 0
     if cursor is .Some(cur) {
         for i in 0..rows.len() { if rows[i].id == cur { start = i + 1 } }

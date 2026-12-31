@@ -55,7 +55,13 @@ the bridge. A failed open is a hard startup failure: there is no
 fallback to the in-memory store (which remains only as the tests'
 store, behind a zero handle). Backups go through `backup_db`, which
 uses SQLite's own backup mechanism, never a raw copy of a live WAL
-pair. The migration in `migrations/` runs at first open. TLS is still
+pair, and they now run: the harness takes one copy per calendar day
+into a `backups/` directory beside the database file, verifies each
+copy by opening it through the bridge before calling it a backup,
+appends one line per run to `backups/run-record.log`, and removes
+copies past the 7-day rotation (sections 14 and 39). A failed backup
+is recorded as failed and never blocks serving. The migration in
+`migrations/` runs at first open. TLS is still
 a later phase: the server speaks plain HTTP locally for now, and the
 core stays transport-agnostic until then.
 

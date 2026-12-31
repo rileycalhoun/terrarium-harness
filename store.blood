@@ -2240,6 +2240,176 @@ pub fn backup_db(db: Db, dest: str) -> i32 needs { harness.StoreBridge } {
     harness.StoreBridge.store_backup(db.store_handle, std.bytes.of_str(dest))
 }
 
+// ---------------------------------------------------------------------
+// Nightly backups (sections 14 and 39). backup_db above is the
+// mechanism; this section is the caller it never had (stub inventory
+// entry 7). One consistent copy of the database per calendar day goes
+// into a `backups` directory beside the database file. A copy counts
+// only once it has been verified, by opening it through the bridge's
+// normal open path (integrity and permission checks included): an
+// unverified backup is a hope with a file name, and section 39 calls
+// it a failed backup, so a copy that fails verification is recorded
+// as failed and removed. Each run appends one plain line to the run
+// record (run-record.log in the same directory), and each run removes
+// copies past the 7-day rotation, so a delete reaches backup copies
+// as they rotate out. The VM-disk and off-box halves of section 39
+// are host operations for the deployment era; nothing here stands in
+// for them.
+
+/// The directory part of a file path: everything before the last
+/// slash, "." when there is none, "/" for a file at the root.
+priv fn parent_dir(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let cut: Option<u64> = .None
+    for i in 0..bytes.len() { if bytes[i] == 47 { cut = .Some(i) } }
+    let .Some(c) = cut else { return "." }
+    if c == 0 { return "/" }
+    path[0..c].clone()
+}
+
+/// The `backups` directory beside the database file at `db_path`.
+pub fn backup_dir_for(db_path: str) -> str {
+    let parent = parent_dir(db_path)
+    if parent == "/" { return "/backups" }
+    "${parent}/backups"
+}
+
+/// The calendar date (YYYY-MM-DD) an ISO timestamp starts with.
+pub fn backup_date(now: str) -> str {
+    if now.len() < 10 { return now.clone() }
+    now[0..10].clone()
+}
+
+/// Days since 1970-01-01 for a YYYY-MM-DD date (days-from-civil), so
+/// a backup copy's age is plain subtraction. Callers pass only dates
+/// that matched the shape checks; a field that does not parse
+/// counts as 0.
+priv fn day_number(date: str) -> i64 {
+    let y0 = (std.num.parse_u64(date[0..4]) catch { _ => 0 }).to_i64()
+    let m = (std.num.parse_u64(date[5..7]) catch { _ => 0 }).to_i64()
+    let d = (std.num.parse_u64(date[8..10]) catch { _ => 0 }).to_i64()
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The date a backup file name carries, when the name is one of
+/// ours: harness-YYYY-MM-DD.db, digits and dashes in their places.
+priv fn backup_name_date(name: str) -> Option<str> {
+    if name.len() != 21 || !name.starts_with("harness-") || !name.ends_with(".db") { return .None }
+    let date = name[8..18]
+    let bytes = std.bytes.of_str(date)
+    for i in 0..10 {
+        let b = bytes[i]
+        if i == 4 || i == 7 { if b != 45 { return .None } }
+        else if b < 48 || b > 57 { return .None }
+    }
+    .Some(date.clone())
+}
+
+/// Append one line to a file, creating it when missing. The caller
+/// decides what a false return means; appending never fails outward.
+priv fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Append)) { .Ok(f) => f, .Err(_) => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.write_all(fd, std.bytes.of_str(line))) is .Ok(_)
+}
+
+/// A backup copy counts only once it opens through the bridge's
+/// normal open path and closes cleanly.
+priv fn verify_backup(dest: str, now: str) -> bool needs { harness.StoreBridge } {
+    match (try open_db(dest, now)) { .Ok(db) => close_db(db) == ST_OK, .Err(_) => false }
+}
+
+/// Remove backup copies past the 7-day rotation (section 14): a copy
+/// dated 7 or more days before `today` goes, so at most the last 7
+/// days of copies stand. Only files named like ours are touched.
+priv fn prune_backups(backup_dir: str, today: str) needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list(backup_dir.clone())) { .Ok(es) => es, .Err(_) => return }
+    let now_days = day_number(today)
+    for e in entries {
+        let is_file = match e.kind { .File => true, _ => false }
+        if !is_file { continue }
+        let .Some(date) = backup_name_date(e.name.clone()) else { continue }
+        if now_days - day_number(date) >= 7 {
+            let _ = try std.sys.Fs.remove("${backup_dir}/${e.name}")
+        }
+    }
+}
+
+/// Take one backup run for the store in `db`: copy, verify, record,
+/// prune. Returns true when a verified copy stands at today's
+/// destination. Never fails outward: every failure lands in the run
+/// record as a failed backup, and a copy that did not verify is
+/// removed rather than left standing as a claim.
+pub fn run_backup(db: Db, backup_dir: str, now: str) -> bool needs { harness.StoreBridge, std.sys.Fs, std.sys.Stdio } {
+    if db.store_handle == 0 { return false }
+    let date = backup_date(now)
+    let dest = "${backup_dir}/harness-${date}.db"
+    let record = "${backup_dir}/run-record.log"
+    let size: Option<u64> = .None
+    if backup_db(db, dest.clone()) == ST_OK && verify_backup(dest.clone(), now) {
+        size = match (try std.sys.Fs.stat(dest.clone())) { .Ok(s) => .Some(s.len), .Err(_) => .None }
+    }
+    let .Some(n) = size else {
+        // The copy did not verify, or its size cannot be stated, so
+        // the run record cannot claim it (section 39: the record is
+        // checked against the store at the size it claims). That is
+        // a failed backup, in those words, and the copy comes off
+        // disk rather than stand as a false claim.
+        let _ = try std.sys.Fs.remove(dest)
+        if !append_line(record, "${date} backup ${dest} failed\n") {
+            std.sys.Stdio.eprintln("error: the backup run record could not be written")
+        }
+        return false
+    }
+    if !append_line(record, "${date} backup ${dest} ${n} bytes verified\n") {
+        std.sys.Stdio.eprintln("error: the backup run record could not be written")
+    }
+    prune_backups(backup_dir.clone(), date)
+    true
+}
+
+/// The nightly cadence: take a backup when the calendar date has
+/// rolled past the last successful one. Called once at startup and
+/// from the server's pump points. A failed backup is recorded in the
+/// run record and logged, and that is all: it never blocks a request
+/// and never stops the server. (The persist-failure stop in
+/// server.blood is a different case: there the live state itself is
+/// un-durable. A failed backup leaves live state exactly as durable
+/// as it was, one night's copy short.)
+pub fn maybe_backup(mut core: Core, now: str) needs { harness.StoreBridge, std.sys.Fs, std.sys.Stdio } {
+    if core.db.store_handle == 0 || core.backup_dir.is_empty() { return }
+    let today = backup_date(now)
+    if core.last_backup_date == today { return }
+    if run_backup(core.db, core.backup_dir.clone(), now) {
+        core.last_backup_date = today
+    } else {
+        std.sys.Stdio.eprintln("warning: the nightly backup failed; see the backup run record")
+    }
+}
+
+/// Startup: learn the backups directory from the database path, then
+/// take today's copy, unless a verified copy for today already
+/// stands (an earlier process may have taken it; a copy that does
+/// not verify is removed and retaken). Called by main after the
+/// store opens; the cadence continues through maybe_backup.
+pub fn startup_backup(mut core: Core, db_path: str, now: str) needs { harness.StoreBridge, std.sys.Fs, std.sys.Stdio } {
+    core.backup_dir = backup_dir_for(db_path)
+    let today = backup_date(now)
+    let dest = "${core.backup_dir}/harness-${today}.db"
+    let stands = match (try std.sys.Fs.exists(dest.clone())) { .Ok(b) => b, .Err(_) => false }
+    if stands {
+        if verify_backup(dest.clone(), now) { core.last_backup_date = today; return }
+        let _ = try std.sys.Fs.remove(dest)
+    }
+    maybe_backup(mut core, now)
+}
+
 
 test "store persists across close and reopen" {
     provide { harness.StoreBridge, harness.crypto.Bridge } {
@@ -2263,5 +2433,84 @@ test "store persists across close and reopen" {
         assert db2.id_counter == 7
         assert db2.feature_flags.len() == 3
         assert close_db(db2) == ST_OK
+    }
+}
+
+test "nightly backup runs, verifies, records, skips, and rotates" {
+    provide { harness.StoreBridge, harness.crypto.Bridge, std.sys.Host } {
+        let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
+        let db_path = ".blood/store-test/backup-${suffix}/harness.db"
+        let dir = backup_dir_for(db_path)
+        let now = "2027-01-15T03:00:00Z"
+        let core = Core.new(now)
+        core.db = open_db(db_path, now)?
+        core.db.accounts.push(Account { id: "a1", username: "riley", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
+        persist_db(core.db)?
+        // Copies from earlier nights, planted before the run: 8 and 7
+        // days old (past the rotation) and 6 days old (inside it).
+        // They go through backup_db itself, so the bridge creates
+        // the backups directory with its own permissions.
+        assert backup_db(core.db, "${dir}/harness-2027-01-07.db") == ST_OK
+        assert backup_db(core.db, "${dir}/harness-2027-01-08.db") == ST_OK
+        assert backup_db(core.db, "${dir}/harness-2027-01-09.db") == ST_OK
+
+        startup_backup(mut core, db_path, now)
+        assert core.backup_dir == dir
+        assert core.last_backup_date == "2027-01-15"
+        // The copy stands and opens cleanly, holding the account.
+        let dest = "${dir}/harness-2027-01-15.db"
+        assert std.sys.Fs.exists(dest.clone())?
+        let copy = open_db(dest.clone(), now)?
+        assert copy.accounts.len() == 1
+        assert copy.accounts[0].username == "riley"
+        assert close_db(copy) == ST_OK
+        // The run record holds the one verified line, no failure.
+        let record = std.sys.Fs.read_text("${dir}/run-record.log")?
+        assert record.contains("2027-01-15")
+        assert record.contains("verified")
+        assert !record.contains("failed")
+        // The rotation took the 8- and 7-day-old copies, kept the
+        // 6-day-old one.
+        assert !std.sys.Fs.exists("${dir}/harness-2027-01-07.db")?
+        assert !std.sys.Fs.exists("${dir}/harness-2027-01-08.db")?
+        assert std.sys.Fs.exists("${dir}/harness-2027-01-09.db")?
+
+        // A second backup call the same day is a no-op.
+        maybe_backup(mut core, "2027-01-15T23:59:59Z")
+        assert std.sys.Fs.read_text("${dir}/run-record.log")? == record
+
+        // The next day takes a fresh copy and a second record line.
+        maybe_backup(mut core, "2027-01-16T03:00:00Z")
+        assert core.last_backup_date == "2027-01-16"
+        assert std.sys.Fs.exists("${dir}/harness-2027-01-16.db")?
+        let record2 = std.sys.Fs.read_text("${dir}/run-record.log")?
+        assert record2.contains("2027-01-16")
+        assert record2.len() > record.len()
+        assert close_db(core.db) == ST_OK
+    }
+}
+
+test "a backup that cannot be taken is recorded as failed" {
+    provide { harness.StoreBridge, harness.crypto.Bridge, std.sys.Host } {
+        let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
+        let db_path = ".blood/store-test/backup-fail-${suffix}/harness.db"
+        let dir = backup_dir_for(db_path)
+        let now = "2027-01-15T03:00:00Z"
+        let db = open_db(db_path, now)?
+        // One good backup through the bridge first, so the backups
+        // directory stands with the bridge's own permissions; then a
+        // directory squatting on today's destination makes the
+        // bridge backup fail.
+        assert backup_db(db, "${dir}/harness-2027-01-01.db") == ST_OK
+        let dest = "${dir}/harness-2027-01-15.db"
+        std.sys.Fs.make_dir_all(dest.clone())?
+        assert !run_backup(db, dir.clone(), now)
+        // Recorded as a failed backup, in those words, and the false
+        // copy does not stand.
+        let record = std.sys.Fs.read_text("${dir}/run-record.log")?
+        assert record.contains("2027-01-15")
+        assert record.contains("failed")
+        assert !std.sys.Fs.exists(dest)?
+        assert close_db(db) == ST_OK
     }
 }

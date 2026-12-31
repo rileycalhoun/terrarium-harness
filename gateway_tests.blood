@@ -335,7 +335,13 @@ test "a run sends on its run-start snapshot after the flag flips off" {
         // The snapshot was taken at run start, flag on.
         let .Some(snap) = core.run_flags.get_cloned(rid.clone()) else { assert false }
         assert snap.cross_account_connections
-        set_flag(mut core.db, "cross_account_connections", false, 100, "op", GT0)?
+        // Flip the sender's side off only, across the cohort boundary:
+        // rollout 0 turns the flag off for every account except a
+        // first-stage one, and the receiver is first-stage, so the
+        // receiver's live value stays on while the sender's goes off.
+        set_flag(mut core.db, "cross_account_connections", true, 0, "op", GT0)?
+        let .Some(bi) = account_idx(core.db, acct_b.clone()) else { assert false }
+        core.db.accounts[bi].in_first_stage = true
         // Mid-run, the send is decided by the snapshot, not the live flag.
         let out = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", "while you work", .None, GT0)?
         assert out is .Accepted { .. }
@@ -346,6 +352,34 @@ test "a run sends on its run-start snapshot after the flag flips off" {
         // With the run over, a new send reads the live flag: refused.
         let after = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m2", "after", .None, GT0)?
         assert after is .Rejected { reason: "not allowlisted" }
+    }
+}
+
+test "a snapshot does not carry a send into an account the flag is off for" {
+    provide { harness.crypto.Bridge } {
+        let core = Core.new(GT0)
+        let acct_a = gmk_account(mut core, "a@example.com")?
+        let acct_b = gmk_account(mut core, "b@example.com")?
+        let (a1, tok1) = hire_agent(mut core, acct_a, "one", "helper", GT0)?
+        let (b1, _) = hire_agent(mut core, acct_b, "uno", "helper", GT0)?
+        assert gconnect(mut core, a1.clone(), b1.clone())?
+        // Opposite sides of the cohort boundary from the start: the
+        // flag is enabled at rollout 0, the sender's account is
+        // first-stage (on), the receiver's is not (off).
+        set_flag(mut core.db, "cross_account_connections", true, 0, "op", GT0)?
+        let .Some(ai) = account_idx(core.db, acct_a.clone()) else { assert false }
+        core.db.accounts[ai].in_first_stage = true
+        core.model.push(CallPlan.ok([.Delta("1"), .Delta("2"), .Delta("3"), .Delta("4"), .Delta("5"), .Delta("6"), .Delta("7"), .Delta("8")]))
+        let _ = send_user_message(mut core, a1.clone(), "long task", "k1", GT0)?
+        gpump_n(mut core, 2)?
+        let .Some(rid) = active_run_of(core.db, a1.clone()) else { assert false }
+        let .Some(snap) = core.run_flags.get_cloned(rid.clone()) else { assert false }
+        assert snap.cross_account_connections
+        // The sender's snapshot is on, but the receiver's own live
+        // value is off, and the receiver side is checked live at
+        // accept: the send is refused.
+        let out = gw_send(mut core, tok1.clone(), a1.clone(), b1.clone(), .None, "m1", "while you work", .None, GT0)?
+        assert out is .Rejected { reason: "not allowlisted" }
     }
 }
 

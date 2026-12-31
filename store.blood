@@ -2439,7 +2439,13 @@ test "store persists across close and reopen" {
 test "nightly backup runs, verifies, records, skips, and rotates" {
     provide { harness.StoreBridge, harness.crypto.Bridge, std.sys.Host } {
         let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
-        let db_path = ".blood/store-test/backup-${suffix}/harness.db"
+        // The scratch tree is .blood/backup-test, not .blood/store-test:
+        // these tests nest the database one level deeper, and the
+        // bridge creates intermediate directories with the process
+        // umask, so nesting under store-test would leave that
+        // directory looser than 0700 and break the durability test's
+        // open (its database parent is store-test itself).
+        let db_path = ".blood/backup-test/run-${suffix}/harness.db"
         let dir = backup_dir_for(db_path)
         let now = "2027-01-15T03:00:00Z"
         let core = Core.new(now)
@@ -2493,7 +2499,7 @@ test "nightly backup runs, verifies, records, skips, and rotates" {
 test "a backup that cannot be taken is recorded as failed" {
     provide { harness.StoreBridge, harness.crypto.Bridge, std.sys.Host } {
         let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
-        let db_path = ".blood/store-test/backup-fail-${suffix}/harness.db"
+        let db_path = ".blood/backup-test/run-fail-${suffix}/harness.db"
         let dir = backup_dir_for(db_path)
         let now = "2027-01-15T03:00:00Z"
         let db = open_db(db_path, now)?

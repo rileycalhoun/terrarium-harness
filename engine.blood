@@ -23,6 +23,16 @@ pub struct RunRt {
     pub text: str
 }
 
+/// One run's feature flags, read once at run start (sections 11, 32):
+/// the account's effective values for the three contract flags. Runtime
+/// state only, keyed by run ID in Core: schema.md records that run-start
+/// flag values are deliberately not stored in a table.
+pub struct FlagSnapshot {
+    pub cross_account_connections: bool
+    pub browser_automation: bool
+    pub host_deploy: bool
+}
+
 /// The harness core: the database, the two stub boundaries, and the
 /// engine's working state. Every API and gateway function takes this by
 /// `mut` and works through it.
@@ -31,6 +41,7 @@ pub struct Core {
     pub model: ModelStub
     pub vm: VmStub
     pub rt: Map<str, RunRt>
+    pub run_flags: Map<str, FlagSnapshot>
     pub booting: Map<str, BootRt>
     pub coalesce_soon: Vec<str>
     /// Consecutive failed store persists at the server's commit
@@ -42,7 +53,7 @@ pub struct Core {
 }
 
 pub fn Core.new(now: str) -> Core {
-    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0 }
+    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), run_flags: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0 }
 }
 
 /// JSON-escape a string for hand-built response and event bodies.
@@ -127,6 +138,22 @@ pub fn account_of_agent(db: Db, agent_id: str) -> str {
     }
 }
 
+/// Capture one account's feature flags for a run starting now
+/// (sections 11, 32).
+pub fn snapshot_flags(db: Db, account: Account) -> FlagSnapshot needs { harness.crypto.Bridge } {
+    FlagSnapshot { cross_account_connections: flag_on(db, account, "cross_account_connections"), browser_automation: flag_on(db, account, "browser_automation"), host_deploy: flag_on(db, account, "host_deploy") }
+}
+
+/// The agent's active run, if any (running or stopping): the run a
+/// gateway send from this agent is made on behalf of. One active run
+/// per agent is the engine's invariant, so this is never ambiguous.
+pub fn active_run_of(db: Db, agent_id: str) -> Option<str> {
+    for r in db.runs {
+        if r.agent_id == agent_id && (r.state == "running" || r.state == "stopping") { return .Some(r.id.clone()) }
+    }
+    .None
+}
+
 /// Open the next model call for a run. On a fail-before-output plan the
 /// call is recorded and the one automatic retry is opened instead; only a
 /// second failure ends the run (Riley's rule, sections 01/03/11).
@@ -160,6 +187,7 @@ priv fn finish_completed(mut core: Core, run_id: str, now: str) needs { harness.
         .None => "",
     }
     let _ = core.rt.remove(run_id)
+    let _ = core.run_flags.remove(run_id)
     let mid = write_agent_message(mut core.db, run.session_id.clone(), run_id, text.clone(), now)?
     emit(mut core.db, run_id, "run_finished", "{\"final_message_id\":\"${esc(mid)}\"}", now)
     let .Some(r2) = run_idx(core.db, run_id) else { return }
@@ -180,6 +208,7 @@ priv fn finish_failed(mut core: Core, run_id: str, code: str, now: str) needs { 
         .None => "",
     }
     let _ = core.rt.remove(run_id)
+    let _ = core.run_flags.remove(run_id)
     if !text.is_empty() {
         let _ = write_agent_message(mut core.db, run.session_id.clone(), run_id, text.clone(), now)?
     }
@@ -204,6 +233,7 @@ priv fn finish_stopped(mut core: Core, run_id: str, now: str) needs { harness.cr
         .None => "",
     }
     let _ = core.rt.remove(run_id)
+    let _ = core.run_flags.remove(run_id)
     if !text.is_empty() {
         let _ = write_agent_message(mut core.db, run.session_id.clone(), run_id, text.clone(), now)?
     }
@@ -266,6 +296,12 @@ priv fn start_run(mut core: Core, run_id: str, now: str) needs { harness.crypto.
     let .Some(r2) = run_idx(core.db, run_id) else { return }
     core.db.runs[r2].state = "running"
     core.db.runs[r2].started_at = .Some(now.clone())
+    // Run-start flag snapshot (sections 11, 32): a queued run reads its
+    // flags here, at its start, not when it was queued, and checks made
+    // on its behalf consult the snapshot for the rest of the run.
+    if account_idx(core.db, account_of_agent(core.db, run.agent_id.clone())) is .Some(ai) {
+        core.run_flags.insert(run_id.clone(), snapshot_flags(core.db, core.db.accounts[ai].clone()))
+    }
     emit(mut core.db, run_id, "run_started", "{\"run_id\":\"${esc(run_id)}\",\"status\":\"working\"}", now)
     let _ = begin_call(mut core, run_id, now)?
 }

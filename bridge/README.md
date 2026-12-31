@@ -85,11 +85,13 @@ connections, behind opaque random handles.
 ## The store (SQLite, candidate B1)
 
 The store exports are the store's own operations, nothing more. No SQL
-text crosses the FFI boundary in either direction: each table's INSERT
-and SELECT statements are fixed inside `src/store.rs`, built only from
-static column definitions that mirror `migrations/0001_init.sql` (a
+text crosses the FFI boundary in either direction: each table's INSERT,
+SELECT and DELETE statements are fixed inside `src/store.rs`, built only
+from static column definitions that mirror `migrations/0001_init.sql`
+(the definitions carry each table's primary-key columns too, and a
 cargo test compares them against the migration itself, column for
-column), and every value travels as a bound parameter. There is no
+column and key for key), and every value travels as a bound parameter.
+Sixteen exports in total: four crypto, twelve store. There is no
 extension-loading surface anywhere: rusqlite is built without the
 `load_extension` feature and no export can load one.
 
@@ -101,6 +103,7 @@ extension-loading surface anywhere: rusqlite is built without the
 | `tb_store_put_counter` | store the harness's id counter (bridge meta table) | |
 | `tb_store_clear` | delete every row of one table (the snapshot wipe) | |
 | `tb_store_put` | insert one encoded row into one table | |
+| `tb_store_delete` | delete one row by primary key; the key blob is the row encoding restricted to the key columns, in key order; a key that does not exist is a successful no-op | |
 | `tb_store_count` | count one table's rows | |
 | `tb_store_get` | read one row by position (rowid order), encoded; two-phase buffer like `tb_password_hash` | -1 with the needed size reported |
 | `tb_store_backup` | snapshot the whole database to a destination path | -7 permissions |
@@ -235,12 +238,15 @@ Notes on the tree, stated plainly:
 
 ## Tests
 
-`cargo test --release`: 20 tests, all passing (9 crypto, 11 store).
+`cargo test --release`: 23 tests, all passing (9 crypto, 14 store).
 
 Store tests: the static column definitions match the migration column
-for column; fresh open migrates (user_version 1, WAL confirmed from a
+for column, primary keys included; fresh open migrates (user_version 1, WAL confirmed from a
 second connection) and reopen does not re-migrate; put/get roundtrips
-are byte-exact, including REAL and NULL fields; a hostile username
+are byte-exact, including REAL and NULL fields; delete removes exactly
+one row by a single-column key and by gateway_dedupe's four-column
+composite key, a delete of a nonexistent key is a successful no-op, and
+malformed key blobs (wrong tag, trailing bytes) are rejected; a hostile username
 (`x'); DROP TABLE accounts;--`) roundtrips verbatim as a bound value
 and the table survives; the foreign-key cascade proof (account clear
 removes agent and session); durability of rows and the id counter

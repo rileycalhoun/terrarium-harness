@@ -39,10 +39,25 @@ pub struct Core {
     /// on state it cannot make durable looks healthy while losing
     /// everything, which the SQLite case's fail-closed rule rejects.
     pub persist_failures: u64
+    /// The directory holding the nightly database backups, or ""
+    /// when backups are off (the in-memory store, the tests). Set by
+    /// main from the database path. Runtime state only: it is never
+    /// persisted, because it is derived from the database path.
+    pub backup_dir: str
+    /// The date (YYYY-MM-DD) of the last successful backup this
+    /// process took, or "" when it has taken none yet. Runtime state
+    /// only, like backup_dir.
+    pub last_backup_date: str
+    /// When the last backup attempt failed (ISO timestamp), or ""
+    /// when no attempt has failed since the last success. Bounds
+    /// retries after a failure to one attempt an hour, so a
+    /// persistent failure (a full disk) does not retry the full copy
+    /// on every pump. Runtime state only.
+    pub last_backup_attempt_failed_at: str
 }
 
 pub fn Core.new(now: str) -> Core {
-    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0 }
+    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0, backup_dir: "", last_backup_date: "", last_backup_attempt_failed_at: "" }
 }
 
 /// JSON-escape a string for hand-built response and event bodies.

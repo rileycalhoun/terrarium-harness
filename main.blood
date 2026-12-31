@@ -2,8 +2,9 @@ namespace harness
 
 /// The harness service entry: open the store, seed one invite code,
 /// build the core, and serve. Configuration is environment only: PORT
-/// (default 8080), TERRARIUM_INVITE (default "dev-invite", for local
-/// use only; the store keeps only the code's hash, and the hash gives
+/// (default 8080), TERRARIUM_INVITE (no default: unset or empty seeds
+/// no invite and sign-up stays closed until the operator sets one;
+/// the store keeps only the code's hash, and the hash gives
 /// a leaked database no resistance beyond the code's own entropy, so
 /// a code for any instance beyond the operator's own machine must be
 /// generated with real entropy, token-strength, 32 random bytes or
@@ -17,15 +18,21 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
     try {
         let port_text = std.sys.Env.var("PORT") ?? "8080"
         let port = (std.num.parse_u64(port_text) catch { _ => 8080 }).to_u16()
-        let invite = std.sys.Env.var("TERRARIUM_INVITE") ?? "dev-invite"
+        // No default invite code: a known default would be a standing
+        // credential on every deployment. Unset or empty seeds nothing
+        // (sign-up stays closed); a set code is seeded by hash and is
+        // never printed, since the operator who set it already has it.
+        let invite = std.sys.Env.var("TERRARIUM_INVITE") ?? ""
         let db_path = std.sys.Env.var("TERRARIUM_DB_PATH") ?? "data/harness.db"
         let core = Core.new(now_iso())
         core.db = open_db(db_path, now_iso())?
         reconcile_restart(mut core, now_iso())
-        seed_invite(mut core, invite, now_iso())?
+        let seeded = !invite.is_empty()
+        if seeded { seed_invite(mut core, invite, now_iso())? }
         persist_db(core.db)?
         startup_backup(mut core, db_path, now_iso())
-        std.sys.Stdio.write_out("terrarium harness on port $port (invite code: $invite)\n")?
+        let invite_note = if seeded { "invite seeded from TERRARIUM_INVITE" } else { "no invite seeded, TERRARIUM_INVITE unset" }
+        std.sys.Stdio.write_out("terrarium harness on port $port ($invite_note)\n")?
         serve(mut core, port)?
         0
     } catch {

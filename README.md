@@ -1,7 +1,7 @@
 # Terrarium Harness
 
 The service core for Terrarium, written in [Blood](https://github.com/) (pinned
-v0.0.22). It implements the decided Terrarium design documents `schema.md` and
+v0.0.28). It implements the decided Terrarium design documents `schema.md` and
 `api-contract.md`: accounts, agents, runs, the event stream, feature flags,
 the VM lifecycle, and the agent-to-agent gateway.
 

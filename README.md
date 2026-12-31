@@ -7,7 +7,7 @@ the VM lifecycle, and the agent-to-agent gateway.
 
 ## What is here
 
-- `api.blood` — the eleven contract endpoints as a transport-agnostic core:
+- `api.blood` — the twenty contract endpoints as a transport-agnostic core (the original eleven plus the nine connection endpoints):
   request in, response out, the settled shapes and error codes.
 - `server.blood` — a small HTTP transport on Blood's std sockets, plus the
   held-open SSE stream for run events (replay via `Last-Event-ID`,

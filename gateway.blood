@@ -90,7 +90,20 @@ pub fn gw_send(mut core: Core, sender_token: str, sender_id: str, receiver_id: s
         let allowed = connection_idx(core.db, sender_id, receiver_id) is .Some(_) && !is_blocked(core.db, receiver_id, sender_id)
         let .Some(sai) = account_idx(core.db, sender.account_id.clone()) else { return .Rejected { reason: "not allowlisted" } }
         let .Some(rai) = account_idx(core.db, receiver.account_id.clone()) else { return .Rejected { reason: "not allowlisted" } }
-        let flags_ok = flag_on(core.db, core.db.accounts[sai], "cross_account_connections") && flag_on(core.db, core.db.accounts[rai], "cross_account_connections")
+        // The flag gate (sections 11, 32): a send made on behalf of a
+        // run — the sender agent has an active run — is decided by that
+        // run's run-start snapshot, for both accounts: the decision is
+        // taken once at run start and not re-decided mid-flight, the
+        // same principle as the accept-time rule for tasks. A send with
+        // no run behind it reads both accounts' live flags.
+        let live_ok = flag_on(core.db, core.db.accounts[sai], "cross_account_connections") && flag_on(core.db, core.db.accounts[rai], "cross_account_connections")
+        let flags_ok = match active_run_of(core.db, sender_id) {
+            .Some(rid) => match core.run_flags.get_cloned(rid) {
+                .Some(snap) => snap.cross_account_connections,
+                .None => live_ok,
+            },
+            .None => live_ok,
+        }
         if !allowed || !flags_ok {
             let tid = new_id(mut core.db)?
             core.db.gw_tasks.push(GwTask { task_id: tid.clone(), context_id: ctx_id.clone(), sender_agent_id: sender_id.clone(), receiver_agent_id: receiver_id.clone(), state: "rejected", rejection_reason: .Some("not allowlisted"), run_id: .None, started_as_of_seq: .None, completed_under_superseded: false, result: .None, created_at: now.clone(), updated_at: now.clone() })

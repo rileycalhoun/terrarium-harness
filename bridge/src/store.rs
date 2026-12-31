@@ -7,7 +7,7 @@
 //! decision) and exports the store's own operations: open, close,
 //! transaction control, and per-table clear / put-row / delete-row /
 //! count / get-row.
-//! No SQL text crosses the FFI boundary: each table's INSERT and SELECT
+//! No SQL text crosses the FFI boundary: each table's upsert and SELECT
 //! statements are fixed inside this module, built only from the static
 //! column definitions below, and every value travels as a bound
 //! parameter. Rows cross the boundary in the small typed encoding
@@ -111,14 +111,31 @@ fn table_def(id: u64) -> Option<&'static TableDef> {
     TABLES.get(id as usize)
 }
 
+/// Put is an upsert: a row whose primary key already exists is
+/// updated in place, never deleted and reinserted. The distinction
+/// matters because most tables carry ON DELETE CASCADE children —
+/// INSERT OR REPLACE (or a delete-then-insert) would fire those
+/// cascades and wipe unchanged child rows mid-transaction. GL-03
+/// stage 2's diff persist puts changed rows into populated tables;
+/// under the old clear-then-insert snapshot flow this never came up.
 fn insert_sql(def: &TableDef) -> String {
     let cols: Vec<&str> = def.cols.iter().map(|(n, _)| *n).collect();
     let marks: Vec<&str> = def.cols.iter().map(|_| "?").collect();
+    let pk: Vec<&str> = def.pk.iter().map(|&i| def.cols[i].0).collect();
+    let sets: Vec<String> = def
+        .cols
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !def.pk.contains(i))
+        .map(|(_, (n, _))| format!("{n} = excluded.{n}"))
+        .collect();
     format!(
-        "INSERT INTO {} ({}) VALUES ({})",
+        "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT({}) DO UPDATE SET {}",
         def.name,
         cols.join(", "),
-        marks.join(", ")
+        marks.join(", "),
+        pk.join(", "),
+        sets.join(", ")
     )
 }
 
@@ -1245,6 +1262,44 @@ mod tests {
         assert_eq!(delete(h, dedupe, &dedupe_key("ag1", "ag2", "ctx1", "m1")), TB_OK);
         assert_eq!(count(h, dedupe), 1);
         assert_eq!(get(h, dedupe, 0), dedupe_row("ag1", "ag2", "ctx1", "m2"));
+        assert_eq!(tb_store_close(h), TB_OK);
+    }
+
+    #[test]
+    fn put_with_an_existing_key_updates_the_row_in_place() {
+        // GL-03 stage 2's diff persist puts changed rows into
+        // populated tables, so put is an upsert: the second put of a
+        // key replaces the row's values and the count does not move.
+        let dir = test_dir("put-upsert");
+        let path = dir.join("harness.db");
+        let (status, out) = open(&path);
+        assert_eq!(status, TB_OK);
+        let h = out[0];
+        let accounts = tid("accounts");
+        put(h, accounts, &account_row("a1", "riley", "h"));
+        put(h, accounts, &account_row("a1", "riley-renamed", "h2"));
+        assert_eq!(count(h, accounts), 1);
+        assert_eq!(get(h, accounts, 0), account_row("a1", "riley-renamed", "h2"));
+        assert_eq!(tb_store_close(h), TB_OK);
+    }
+
+    #[test]
+    fn put_upsert_of_a_parent_row_keeps_its_cascade_children() {
+        // The upsert must not delete the row on its way in: accounts
+        // have ON DELETE CASCADE children, and a delete-and-reinsert
+        // put (INSERT OR REPLACE included) would wipe them. Rewriting
+        // the account must leave its agent standing.
+        let dir = test_dir("put-upsert-cascade");
+        let path = dir.join("harness.db");
+        let (status, out) = open(&path);
+        assert_eq!(status, TB_OK);
+        let h = out[0];
+        put(h, tid("accounts"), &account_row("a1", "riley", "h"));
+        put(h, tid("agents"), &agent_row("ag1", "a1", "rex"));
+        put(h, tid("accounts"), &account_row("a1", "riley", "new-hash"));
+        assert_eq!(count(h, tid("accounts")), 1);
+        assert_eq!(count(h, tid("agents")), 1);
+        assert_eq!(get(h, tid("agents"), 0), agent_row("ag1", "a1", "rex"));
         assert_eq!(tb_store_close(h), TB_OK);
     }
 

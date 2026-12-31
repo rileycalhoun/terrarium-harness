@@ -177,14 +177,7 @@ priv fn agent_row_json(core: Core, agent: Agent, now: str) -> str {
             }
         }
     }
-    for r in core.db.runs {
-        if r.agent_id == agent.id && r.state == "failed" {
-            needs_you = match session.needs_you_dismissed_at {
-                .Some(d) => ts_of(r.ended_at ?? r.created_at.clone()) > ts_of(d),
-                .None => true,
-            }
-        }
-    }
+    needs_you = needs_you_outstanding(core, agent.id.clone())
     "{\"id\":\"${esc(agent.id)}\",\"name\":\"${esc(agent.name)}\",\"role\":\"${esc(agent.role_prompt)}\",\"status\":\"$status\",\"preview\":\"${esc(preview)}\",\"last_activity_at\":\"${esc(last_at)}\",\"unread\":$unread,\"needs_you\":$needs_you}"
 }
 

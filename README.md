@@ -43,9 +43,14 @@ The store is SQLite, inside the Rust bridge (candidate B1 in
 2026-12-30). `store.blood`'s interface is unchanged: the engine,
 gateway, and API still work on the in-memory row vectors, `open_db`
 loads every table from SQLite at startup, and `persist_db` writes the
-whole state back in one bridge transaction at the server's commit
-points (after each request's pumps, and inside the events-stream
-loop). No SQL text crosses the FFI; the bridge exports the store's own
+changes since the last commit back in one bridge transaction at the
+server's commit points (after each request's pumps, and inside the
+events-stream loop): it diffs the vectors against a shadow of the
+last persisted state (primary-key hex -> encoded row, built by
+`open_db` from the rows it loads), puts new and changed rows through
+the bridge's upsert, and deletes vanished rows by key. Unchanged rows
+are not written at all; the shadow swaps only after a commit lands,
+so a failed persist replays the same diff next time. No SQL text crosses the FFI; the bridge exports the store's own
 operations with fixed parameterised statements. The database file is
 named by `TERRARIUM_DB_PATH` (default `data/harness.db`), created with
 directory 0700 and file 0600 permissions and checked on every open;

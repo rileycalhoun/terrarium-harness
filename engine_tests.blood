@@ -177,11 +177,18 @@ test "restart reconciliation: live runs interrupted, queued runs left alone" {
         let _ = stop_run(mut core, run3.clone(), ET0)
         assert erun_of(core, agent2.clone()).state == "stopping"
 
+        // Both live runs hold flag snapshots from their starts.
+        assert core.run_flags.get_cloned(run_id.clone()) is .Some(_)
+        assert core.run_flags.get_cloned(run3.clone()) is .Some(_)
+
         reconcile_restart(mut core, ET0)
 
         let .Some(ri) = run_idx(core.db, run_id.clone()) else { assert false }
         let run = core.db.runs[ri].clone()
         assert run.state == "interrupted"
+        // The interrupted runs' snapshots are dropped with them.
+        assert core.run_flags.get_cloned(run_id.clone()) is .None
+        assert core.run_flags.get_cloned(run3.clone()) is .None
         assert run.ended_at is .Some(_)
         assert run.total_calls == .Some(1)
         assert run.total_input_tokens == .Some(10)

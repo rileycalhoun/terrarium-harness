@@ -540,6 +540,29 @@ pub fn stop_run(mut core: Core, run_id: str, now: str) -> Option<str> {
     .Some(state)
 }
 
+/// Startup reconciliation (section 01, startup step 3): a run left in a
+/// working state (running or stopping) by a previous shutdown is marked
+/// interrupted and never resumed. Its totals are rolled up as far as
+/// they go and its stored events are dropped, under the run-end
+/// coalescing discipline: a final message row, if one was written,
+/// stands. Queued runs are not active and are left alone; the pump
+/// starts them as usual. Called once from main after the store opens,
+/// before serving; a second call is a no-op. In-memory test cores see
+/// it only when a test calls it directly.
+pub fn reconcile_restart(mut core: Core, now: str) {
+    let live: Vec<str> = []
+    for r in core.db.runs {
+        if r.state == "running" || r.state == "stopping" { live.push(r.id.clone()) }
+    }
+    for run_id in live {
+        let .Some(ri) = run_idx(core.db, run_id) else { continue }
+        core.db.runs[ri].state = "interrupted"
+        core.db.runs[ri].ended_at = .Some(now.clone())
+        rollup_run(mut core.db, run_id)
+        coalesce(mut core.db, run_id)
+    }
+}
+
 /// The six agent statuses, derived from the run and VM records (section
 /// 02): never stored.
 pub fn agent_status(core: Core, agent_id: str) -> str {

@@ -143,6 +143,57 @@ test "stop leaves a stopped status until the next run" {
     }
 }
 
+test "restart reconciliation: live runs interrupted, queued runs left alone" {
+    provide { harness.crypto.Bridge } {
+        let core = Core.new(ET0)
+        let acct = emk_account(mut core, "a@example.com")?
+        let (agent, _) = hire_agent(mut core, acct.clone(), "rex", "helper", ET0)?
+        // A run left running at shutdown, with stored events and one
+        // recorded model call whose totals must roll up.
+        core.model.push(CallPlan.ok([.Delta("part"), .Delta("rest")]))
+        let out = send_user_message(mut core, agent.clone(), "go", "k1", ET0)?
+        let .Started { run_id } = out else { assert false }
+        epump_n(mut core, 1)?
+        assert erun_of(core, agent.clone()).state == "running"
+        assert !core.db.run_events.is_empty()
+        core.db.model_calls.push(ModelCall { id: "call-1", run_id: run_id.clone(), agent_id: agent.clone(), account_id: acct.clone(), is_retry: false, model: "m", input_tokens: 10, output_tokens: 4, cache_read_tokens: 1, cache_miss_tokens: 9, cache_reported: true, latency_ms: 5, created_at: ET0 })
+        // A second send queues behind the live run.
+        let out2 = send_user_message(mut core, agent.clone(), "later", "k2", ET0)?
+        assert out2 is .Queued { .. }
+        // A second agent's run is left stopping.
+        let (agent2, _) = hire_agent(mut core, acct.clone(), "max", "helper", ET0)?
+        core.model.push(CallPlan.ok([.Delta("x"), .Delta("y")]))
+        let out3 = send_user_message(mut core, agent2.clone(), "go", "k3", ET0)?
+        assert out3 is .Started { .. }
+        let run3 = erun_of(core, agent2.clone()).id.clone()
+        let _ = stop_run(mut core, run3.clone(), ET0)
+        assert erun_of(core, agent2.clone()).state == "stopping"
+
+        reconcile_restart(mut core, ET0)
+
+        let .Some(ri) = run_idx(core.db, run_id.clone()) else { assert false }
+        let run = core.db.runs[ri].clone()
+        assert run.state == "interrupted"
+        assert run.ended_at is .Some(_)
+        assert run.total_calls == .Some(1)
+        assert run.total_input_tokens == .Some(10)
+        // The interrupted runs' stored events are dropped.
+        for e in core.db.run_events { assert e.run_id != run_id && e.run_id != run3 }
+        let .Some(r3i) = run_idx(core.db, run3.clone()) else { assert false }
+        assert core.db.runs[r3i].state == "interrupted"
+        // The queued run is not active work: it survives the restart,
+        // and the first agent's status is no longer working.
+        assert core.db.runs[1].state == "queued"
+        assert agent_status(core, agent.clone()) == "queued"
+        assert agent_status(core, agent2.clone()) == "idle"
+        // Idempotent: a second pass leaves the records as they were.
+        reconcile_restart(mut core, ET0)
+        let .Some(ri2) = run_idx(core.db, run_id.clone()) else { assert false }
+        assert core.db.runs[ri2].state == "interrupted"
+        assert core.db.runs[1].state == "queued"
+    }
+}
+
 test "coalesced replay rebuilds the stream from the record" {
     provide { harness.crypto.Bridge } {
         let core = Core.new(ET0)

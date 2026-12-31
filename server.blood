@@ -197,9 +197,13 @@ priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net,
     let _ = try write_response(client, final_resp)
 }
 
-/// Serve forever on `port`, one connection at a time.
-pub fn serve(mut core: Core, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+/// Serve forever on the IPv4 address `bind_bits` (network-order bits,
+/// as Ipv4Addr.from_bits takes them) and `port`, one connection at a
+/// time. main supplies the bits from TERRARIUM_BIND, defaulting to
+/// localhost; the Kane deployment sets Kane's tailnet address so the
+/// service answers only on the tailnet interface.
+pub fn serve(mut core: Core, bind_bits: u32, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind_bits), port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     for _ in 0..std.u64.MAX {
         let client = std.sys.Net.accept(listener)?

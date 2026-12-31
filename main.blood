@@ -9,6 +9,9 @@ namespace harness
 /// a code for any instance beyond the operator's own machine must be
 /// generated with real entropy, token-strength, 32 random bytes or
 /// the equivalent in a generated string, never human-chosen), and
+/// TERRARIUM_BIND (default "127.0.0.1", a dotted IPv4 address; an
+/// unparseable value is a hard startup failure, never a silent
+/// fallback), and
 /// TERRARIUM_DB_PATH (default "data/harness.db"), the
 /// SQLite store file. The bridge creates its directory 0700 and the
 /// file 0600 and refuses wider permissions; a store that cannot open
@@ -18,6 +21,11 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
     try {
         let port_text = std.sys.Env.var("PORT") ?? "8080"
         let port = (std.num.parse_u64(port_text) catch { _ => 8080 }).to_u16()
+        let bind_text = std.sys.Env.var("TERRARIUM_BIND") ?? "127.0.0.1"
+        let .Some(bind_bits) = parse_ipv4(bind_text) else {
+            std.sys.Stdio.eprintln("error: TERRARIUM_BIND is not a dotted IPv4 address: $bind_text")
+            return 1
+        }
         // No default invite code: a known default would be a standing
         // credential on every deployment. Unset or empty seeds nothing
         // (sign-up stays closed); a set code is seeded by hash and is
@@ -32,12 +40,30 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
         persist_db(core.db)?
         startup_backup(mut core, db_path, now_iso())
         let invite_note = if seeded { "invite seeded from TERRARIUM_INVITE" } else { "no invite seeded, TERRARIUM_INVITE unset" }
-        std.sys.Stdio.write_out("terrarium harness on port $port ($invite_note)\n")?
-        serve(mut core, port)?
+        std.sys.Stdio.write_out("terrarium harness on $bind_text:$port ($invite_note)\n")?
+        serve(mut core, bind_bits, port)?
         0
     } catch {
         std.sys.IoError { .. } => 1,
         std.os.Errno { .. } => 1,
     }
   }
+}
+
+/// Parse a dotted IPv4 address into the network-order bits
+/// Ipv4Addr.from_bits takes (first octet most significant, as the
+/// std example's LOOPBACK constant 2130706433 = 127.0.0.1 shows).
+/// Anything that is not four decimal octets in range is .None, and
+/// main treats that as a hard startup failure.
+fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let bits: u32 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return .None }
+        let v = std.num.parse_u64(p) catch { _ => return .None }
+        if v > 255 { return .None }
+        bits = (bits << 8) | v.to_u32()
+    }
+    .Some(bits)
 }

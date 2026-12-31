@@ -3,7 +3,10 @@ namespace harness
 /// The harness service entry: open the store, seed one invite code,
 /// build the core, and serve. Configuration is environment only: PORT
 /// (default 8080), TERRARIUM_INVITE (default "dev-invite", for local
-/// use only), and TERRARIUM_DB_PATH (default "data/harness.db"), the
+/// use only; a real deployment must seed a high-entropy, token-strength
+/// code, because the store keeps only the code's hash and the hash
+/// does not rescue a guessable code), and TERRARIUM_DB_PATH (default
+/// "data/harness.db"), the
 /// SQLite store file. The bridge creates its directory 0700 and the
 /// file 0600 and refuses wider permissions; a store that cannot open
 /// is a hard startup failure, never a fallback to memory.

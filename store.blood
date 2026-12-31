@@ -1,15 +1,14 @@
 namespace harness
 
-// The persistence layer. GAP, stated plainly: schema.md settles on SQLite,
-// and Blood's SQLite bindings (pkg/bsqlite, pkg/sql) are fetched external
-// packages. Under Riley's Blood-first rule they may not be implemented until
-// vetted by an agent and approved by Riley, so this build keeps the same
-// tables, constraints, and access patterns in pure Blood, in memory, behind
-// this file's functions. Nothing outside this file touches the row vectors
-// directly, so swapping this layer for real SQLite later (executing
-// migrations/0001_init.sql, which mirrors these tables column for column)
-// changes no caller. Durability across a harness restart is the known cost
-// until then: rows live as long as the process does.
+// The persistence layer. The tables, constraints, and access patterns
+// are schema.md's, kept behind this file's functions: nothing outside
+// this file touches the row vectors directly. Rows are durable in
+// SQLite through the Rust bridge (candidate B1, approved by Riley
+// 2026-12-30; the case is ~/workspace/terrarium/sqlite-vetting-case.md).
+// open_db loads the database into these vectors at startup and
+// persist_db writes the whole state back at the server's commit points
+// (see the persistence section at the bottom of this file). A Db built
+// by Db.new is the in-memory store the tests use (store_handle 0).
 
 pub struct Account {
     pub id: str
@@ -386,12 +385,15 @@ pub struct Db {
     pub host_grants: Vec<HostGrant>
     pub loop_states: Vec<LoopState>
     pub id_counter: u64
+    /// The bridge's store connection handle, or 0 for the in-memory
+    /// store (Db.new). Set only by open_db.
+    pub store_handle: u64
 }
 
-/// A fresh database with the decided initial flag set seeded (api-contract.md:
-/// the three day-one flags, all on, full rollout).
-pub fn Db.new(now: str) -> Db {
-    let db = Db {
+/// An empty database: every table empty and no bridge connection
+/// (store_handle 0, the in-memory store).
+fn Db.blank() -> Db {
+    Db {
         accounts: [], invites: [], device_tokens: [], router_keys: [],
         agents: [], vms: [], vm_events: [], snapshots: [], sessions: [],
         messages: [], runs: [], run_events: [], tool_calls: [],
@@ -400,10 +402,23 @@ pub fn Db.new(now: str) -> Db {
         connections: [], conn_blocks: [], feature_flags: [], flag_changes: [],
         config: [], model_calls: [], mcp_servers: [], skill_audits: [],
         imported_skills: [], host_grants: [], loop_states: [], id_counter: 0,
+        store_handle: 0,
     }
+}
+
+/// The decided initial flag set (api-contract.md: the three day-one
+/// flags, all on, full rollout).
+fn seed_day_one_flags(mut db: Db, now: str) {
     for name in ["cross_account_connections", "browser_automation", "host_deploy"] {
         db.feature_flags.push(FeatureFlag { name: name.clone(), enabled: true, rollout_percent: 100, updated_at: now.clone(), updated_by: "system" })
     }
+}
+
+/// A fresh database with the decided initial flag set seeded (api-contract.md:
+/// the three day-one flags, all on, full rollout).
+pub fn Db.new(now: str) -> Db {
+    let db = Db.blank()
+    seed_day_one_flags(mut db, now)
     db
 }
 
@@ -736,5 +751,1502 @@ test "ids are unique" {
         let b = new_id(mut db)?
         assert a != b
         assert a.len() == 32
+    }
+}
+
+// ---- SQLite persistence (candidate B1, approved by Riley 2026-12-30) ----
+//
+// The store's rows live in SQLite, inside the Rust bridge (bridge/src/
+// store.rs): rusqlite with the bundled amalgamation, the narrow operation
+// set below, no SQL text crossing the FFI. The case and the audit's
+// conditions are in ~/workspace/terrarium/sqlite-vetting-case.md and
+// security-review-sqlite-case-2026-12-30.md.
+//
+// How it fits this file's interface: engine, gateway, and api code keep
+// mutating Db's vectors exactly as before. open_db loads every table
+// into those vectors at startup; persist_db writes the whole state back
+// in one bridge transaction at the server's commit points (server.blood:
+// after each request's pumps). A Db with store_handle 0 is the in-memory
+// store the tests use; persist_db and close_db are no-ops for it. A
+// failed open_db is a hard error: there is no fallback to the in-memory
+// store on any path.
+//
+// shortcut: whole-state snapshot persistence, not write-through per
+// mutation. The tables are small per host (one process, section 01), so
+// a snapshot is cheap; the upgrade path is per-operation write-through
+// behind these same functions if a table ever grows teeth.
+//
+// Rows cross the FFI in a small typed encoding, one tag byte per field
+// in DDL column order: 0 = NULL, 1 = text (u32 LE length + UTF-8),
+// 2 = integer (i64 LE; bools as 0/1), 3 = real (f64 bits as u64 LE).
+// The bridge validates every tag against its static column definitions
+// and binds every value as a parameter.
+
+extern service StoreBridge {
+    fn store_open(path: [u8], mut out: [u64]) -> i32 = "tb_store_open"
+    fn store_close(handle: u64) -> i32 = "tb_store_close"
+    fn store_begin(handle: u64) -> i32 = "tb_store_begin"
+    fn store_commit(handle: u64) -> i32 = "tb_store_commit"
+    fn store_rollback(handle: u64) -> i32 = "tb_store_rollback"
+    fn store_put_counter(handle: u64, counter: u64) -> i32 = "tb_store_put_counter"
+    fn store_clear(handle: u64, table: u64) -> i32 = "tb_store_clear"
+    fn store_put(handle: u64, table: u64, row: [u8]) -> i32 = "tb_store_put"
+    fn store_count(handle: u64, table: u64, mut out: [u64]) -> i32 = "tb_store_count"
+    fn store_get(handle: u64, table: u64, index: u64, mut out: [u8], mut written: [u64]) -> i32 = "tb_store_get"
+    fn store_backup(handle: u64, dest: [u8]) -> i32 = "tb_store_backup"
+}
+
+// Bridge status codes used here (bridge/src/lib.rs).
+const ST_OK: i32 = 0
+const ST_BUFFER: i32 = -1
+const T_ACCOUNTS: u64 = 0
+const T_INVITES: u64 = 1
+const T_DEVICE_TOKENS: u64 = 2
+const T_ROUTER_KEYS: u64 = 3
+const T_AGENTS: u64 = 4
+const T_VMS: u64 = 5
+const T_VM_EVENTS: u64 = 6
+const T_SNAPSHOTS: u64 = 7
+const T_SESSIONS: u64 = 8
+const T_MESSAGES: u64 = 9
+const T_RUNS: u64 = 10
+const T_RUN_EVENTS: u64 = 11
+const T_TOOL_CALLS: u64 = 12
+const T_GW_CONTEXTS: u64 = 13
+const T_GW_LOG: u64 = 14
+const T_GW_TASKS: u64 = 15
+const T_GW_OUTBOX: u64 = 16
+const T_GW_DEDUPE: u64 = 17
+const T_GW_DELIVERY: u64 = 18
+const T_GW_AUDIT: u64 = 19
+const T_CONN_REQUESTS: u64 = 20
+const T_CONNECTIONS: u64 = 21
+const T_CONN_BLOCKS: u64 = 22
+const T_FEATURE_FLAGS: u64 = 23
+const T_FLAG_CHANGES: u64 = 24
+const T_CONFIG: u64 = 25
+const T_MODEL_CALLS: u64 = 26
+const T_MCP_SERVERS: u64 = 27
+const T_SKILL_AUDITS: u64 = 28
+const T_IMPORTED_SKILLS: u64 = 29
+const T_HOST_GRANTS: u64 = 30
+const T_LOOP_STATES: u64 = 31
+
+// ---- row encoding ----
+
+fn enc_text(mut b: std.bytes.Bytes, v: str) {
+    b.push_byte(1)
+    let raw = std.bytes.of_str(v)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+fn enc_text_opt(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .None => b.push_byte(0),
+        .Some(s) => enc_text(mut b, s),
+    }
+}
+
+fn enc_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(2)
+    b.push_u64_le(v)
+}
+
+fn enc_u64_opt(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .None => b.push_byte(0),
+        .Some(x) => enc_u64(mut b, x),
+    }
+}
+
+fn enc_i64_opt(mut b: std.bytes.Bytes, v: Option<i64>) {
+    match v {
+        .None => b.push_byte(0),
+        .Some(x) => {
+            b.push_byte(2)
+            b.push_u64_le(x.to_u64())
+        }
+    }
+}
+
+fn enc_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(2)
+    b.push_u64_le(if v { 1 } else { 0 })
+}
+
+fn enc_real_opt(mut b: std.bytes.Bytes, v: Option<f64>) {
+    match v {
+        .None => b.push_byte(0),
+        .Some(x) => {
+            b.push_byte(3)
+            b.push_u64_le(x.to_bits())
+        }
+    }
+}
+
+// ---- row decoding (None anywhere means the stored row is malformed;
+// loading fails closed rather than guessing) ----
+
+fn dec_text(mut r: std.bytes.Reader) -> Option<str> {
+    let tag = r.u8()?
+    if tag != 1 { return .None }
+    let len = r.u32_le()?
+    let raw = r.take(len.to_u64())?
+    let s = std.text.from_utf8_slice(raw) catch { _ => return .None }
+    .Some(s)
+}
+
+fn dec_text_opt(mut r: std.bytes.Reader) -> Option<Option<str>> {
+    let tag = r.u8()?
+    if tag == 0 { return .Some(.None) }
+    if tag != 1 { return .None }
+    let len = r.u32_le()?
+    let raw = r.take(len.to_u64())?
+    let s = std.text.from_utf8_slice(raw) catch { _ => return .None }
+    .Some(.Some(s))
+}
+
+fn dec_u64(mut r: std.bytes.Reader) -> Option<u64> {
+    let tag = r.u8()?
+    if tag != 2 { return .None }
+    r.u64_le()
+}
+
+fn dec_u64_opt(mut r: std.bytes.Reader) -> Option<Option<u64>> {
+    let tag = r.u8()?
+    if tag == 0 { return .Some(.None) }
+    if tag != 2 { return .None }
+    let v = r.u64_le()?
+    .Some(.Some(v))
+}
+
+fn dec_i64_opt(mut r: std.bytes.Reader) -> Option<Option<i64>> {
+    let tag = r.u8()?
+    if tag == 0 { return .Some(.None) }
+    if tag != 2 { return .None }
+    let v = r.u64_le()?
+    .Some(.Some(v.to_i64()))
+}
+
+fn dec_bool(mut r: std.bytes.Reader) -> Option<bool> {
+    let tag = r.u8()?
+    if tag != 2 { return .None }
+    let v = r.u64_le()?
+    if v == 0 { return .Some(false) }
+    if v == 1 { return .Some(true) }
+    .None
+}
+
+fn dec_real_opt(mut r: std.bytes.Reader) -> Option<Option<f64>> {
+    let tag = r.u8()?
+    if tag == 0 { return .Some(.None) }
+    if tag != 3 { return .None }
+    let bits = r.u64_le()?
+    .Some(.Some(f64.from_bits(bits)))
+}
+
+// ---- bridge row access ----
+
+fn store_count_of(db: Db, table: u64) -> Option<u64> needs { harness.StoreBridge } {
+    let out: Vec<u64> = [0]
+    let st = harness.StoreBridge.store_count(db.store_handle, table, mut out.view_of_mut())
+    if st != ST_OK { return .None }
+    .Some(out[0])
+}
+
+fn store_get_row(db: Db, table: u64, index: u64) -> Option<Vec<u8>> needs { harness.StoreBridge } {
+    let probe: Vec<u8> = []
+    let written: Vec<u64> = [0]
+    let st = harness.StoreBridge.store_get(db.store_handle, table, index, mut probe.view_of_mut(), mut written.view_of_mut())
+    if st == ST_OK { return .Some(probe) }
+    if st != ST_BUFFER { return .None }
+    let buf: Vec<u8> = []
+    for _ in 0..written[0] { buf.push(0) }
+    st = harness.StoreBridge.store_get(db.store_handle, table, index, mut buf.view_of_mut(), mut written.view_of_mut())
+    if st != ST_OK { return .None }
+    .Some(buf)
+}
+
+fn save_accounts(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_ACCOUNTS)
+    if st != ST_OK { return st }
+    for row in db.accounts {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.username)
+        enc_text(mut b, row.password_hash)
+        enc_u64(mut b, row.concurrency_limit)
+        enc_bool(mut b, row.in_first_stage)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_ACCOUNTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_accounts(blob: [u8]) -> Option<Account> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Account { id: dec_text(mut r)?, username: dec_text(mut r)?, password_hash: dec_text(mut r)?, concurrency_limit: dec_u64(mut r)?, in_first_stage: dec_bool(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_accounts(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_ACCOUNTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_ACCOUNTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_accounts(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.accounts.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_invites(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_INVITES)
+    if st != ST_OK { return st }
+    for row in db.invites {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.code)
+        enc_text(mut b, row.created_at)
+        enc_text_opt(mut b, row.redeemed_by_account_id)
+        enc_text_opt(mut b, row.redeemed_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_INVITES, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_invites(blob: [u8]) -> Option<Invite> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Invite { id: dec_text(mut r)?, code: dec_text(mut r)?, created_at: dec_text(mut r)?, redeemed_by_account_id: dec_text_opt(mut r)?, redeemed_at: dec_text_opt(mut r)? })
+}
+
+fn load_invites(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_INVITES) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_INVITES, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_invites(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.invites.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_device_tokens(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_DEVICE_TOKENS)
+    if st != ST_OK { return st }
+    for row in db.device_tokens {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.account_id)
+        enc_text(mut b, row.token_hash)
+        enc_text_opt(mut b, row.device_label)
+        enc_text_opt(mut b, row.push_token)
+        enc_text(mut b, row.created_at)
+        enc_text_opt(mut b, row.revoked_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_DEVICE_TOKENS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_device_tokens(blob: [u8]) -> Option<DeviceToken> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(DeviceToken { id: dec_text(mut r)?, account_id: dec_text(mut r)?, token_hash: dec_text(mut r)?, device_label: dec_text_opt(mut r)?, push_token: dec_text_opt(mut r)?, created_at: dec_text(mut r)?, revoked_at: dec_text_opt(mut r)? })
+}
+
+fn load_device_tokens(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_DEVICE_TOKENS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_DEVICE_TOKENS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_device_tokens(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.device_tokens.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_router_keys(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_ROUTER_KEYS)
+    if st != ST_OK { return st }
+    for row in db.router_keys {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.account_id)
+        enc_text(mut b, row.label)
+        enc_text(mut b, row.secret_ref)
+        enc_text(mut b, row.created_at)
+        enc_text_opt(mut b, row.revoked_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_ROUTER_KEYS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_router_keys(blob: [u8]) -> Option<RouterKey> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(RouterKey { account_id: dec_text(mut r)?, label: dec_text(mut r)?, secret_ref: dec_text(mut r)?, created_at: dec_text(mut r)?, revoked_at: dec_text_opt(mut r)? })
+}
+
+fn load_router_keys(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_ROUTER_KEYS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_ROUTER_KEYS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_router_keys(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.router_keys.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_agents(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_AGENTS)
+    if st != ST_OK { return st }
+    for row in db.agents {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.account_id)
+        enc_text(mut b, row.name)
+        enc_text(mut b, row.role_prompt)
+        enc_bool(mut b, row.is_host_agent)
+        enc_text_opt(mut b, row.gateway_token_hash)
+        enc_text_opt(mut b, row.catalog_build_error)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_AGENTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_agents(blob: [u8]) -> Option<Agent> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Agent { id: dec_text(mut r)?, account_id: dec_text(mut r)?, name: dec_text(mut r)?, role_prompt: dec_text(mut r)?, is_host_agent: dec_bool(mut r)?, gateway_token_hash: dec_text_opt(mut r)?, catalog_build_error: dec_text_opt(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_agents(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_AGENTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_AGENTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_agents(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.agents.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_vms(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_VMS)
+    if st != ST_OK { return st }
+    for row in db.vms {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.state)
+        enc_bool(mut b, row.deleting)
+        enc_text_opt(mut b, row.failure_reason)
+        enc_u64(mut b, row.vcpu)
+        enc_u64(mut b, row.ram_mib)
+        enc_u64(mut b, row.disk_gib)
+        enc_text(mut b, row.image_hash)
+        enc_text_opt(mut b, row.tap_name)
+        enc_text_opt(mut b, row.socket_path)
+        enc_text_opt(mut b, row.chroot_path)
+        enc_text_opt(mut b, row.workspace_disk_path)
+        enc_text_opt(mut b, row.root_disk_path)
+        enc_text(mut b, row.created_at)
+        enc_text(mut b, row.updated_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_VMS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_vms(blob: [u8]) -> Option<Vm> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Vm { agent_id: dec_text(mut r)?, state: dec_text(mut r)?, deleting: dec_bool(mut r)?, failure_reason: dec_text_opt(mut r)?, vcpu: dec_u64(mut r)?, ram_mib: dec_u64(mut r)?, disk_gib: dec_u64(mut r)?, image_hash: dec_text(mut r)?, tap_name: dec_text_opt(mut r)?, socket_path: dec_text_opt(mut r)?, chroot_path: dec_text_opt(mut r)?, workspace_disk_path: dec_text_opt(mut r)?, root_disk_path: dec_text_opt(mut r)?, created_at: dec_text(mut r)?, updated_at: dec_text(mut r)? })
+}
+
+fn load_vms(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_VMS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_VMS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_vms(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.vms.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_vm_events(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_VM_EVENTS)
+    if st != ST_OK { return st }
+    for row in db.vm_events {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.event)
+        enc_text_opt(mut b, row.detail)
+        enc_i64_opt(mut b, row.duration_ms)
+        enc_i64_opt(mut b, row.fc_memory_bytes)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_VM_EVENTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_vm_events(blob: [u8]) -> Option<VmEvent> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(VmEvent { id: dec_text(mut r)?, agent_id: dec_text(mut r)?, event: dec_text(mut r)?, detail: dec_text_opt(mut r)?, duration_ms: dec_i64_opt(mut r)?, fc_memory_bytes: dec_i64_opt(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_vm_events(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_VM_EVENTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_VM_EVENTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_vm_events(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.vm_events.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_snapshots(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_SNAPSHOTS)
+    if st != ST_OK { return st }
+    for row in db.snapshots {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.chain_id)
+        enc_u64(mut b, row.seq_in_chain)
+        enc_text(mut b, row.kind)
+        enc_text(mut b, row.file_path)
+        enc_text(mut b, row.hash)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_SNAPSHOTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_snapshots(blob: [u8]) -> Option<SnapshotRow> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(SnapshotRow { id: dec_text(mut r)?, agent_id: dec_text(mut r)?, chain_id: dec_text(mut r)?, seq_in_chain: dec_u64(mut r)?, kind: dec_text(mut r)?, file_path: dec_text(mut r)?, hash: dec_text(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_snapshots(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_SNAPSHOTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_SNAPSHOTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_snapshots(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.snapshots.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_sessions(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_SESSIONS)
+    if st != ST_OK { return st }
+    for row in db.sessions {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.agent_id)
+        enc_text_opt(mut b, row.last_read_at)
+        enc_text_opt(mut b, row.needs_you_dismissed_at)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_SESSIONS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_sessions(blob: [u8]) -> Option<Session> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Session { id: dec_text(mut r)?, agent_id: dec_text(mut r)?, last_read_at: dec_text_opt(mut r)?, needs_you_dismissed_at: dec_text_opt(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_sessions(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_SESSIONS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_SESSIONS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_sessions(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.sessions.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_messages(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_MESSAGES)
+    if st != ST_OK { return st }
+    for row in db.messages {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.session_id)
+        enc_u64(mut b, row.seq)
+        enc_text(mut b, row.kind)
+        enc_text_opt(mut b, row.from_agent_id)
+        enc_text_opt(mut b, row.run_id)
+        enc_text(mut b, row.body)
+        enc_text_opt(mut b, row.client_key)
+        enc_text_opt(mut b, row.client_key_body_hash)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_MESSAGES, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_messages(blob: [u8]) -> Option<Message> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Message { id: dec_text(mut r)?, session_id: dec_text(mut r)?, seq: dec_u64(mut r)?, kind: dec_text(mut r)?, from_agent_id: dec_text_opt(mut r)?, run_id: dec_text_opt(mut r)?, body: dec_text(mut r)?, client_key: dec_text_opt(mut r)?, client_key_body_hash: dec_text_opt(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_messages(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_MESSAGES) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_MESSAGES, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_messages(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.messages.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_runs(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_RUNS)
+    if st != ST_OK { return st }
+    for row in db.runs {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.session_id)
+        enc_text(mut b, row.kind)
+        enc_text_opt(mut b, row.parent_run_id)
+        enc_text_opt(mut b, row.brief)
+        enc_text_opt(mut b, row.gateway_task_id)
+        enc_text(mut b, row.state)
+        enc_text_opt(mut b, row.error_code)
+        enc_text_opt(mut b, row.started_at)
+        enc_text_opt(mut b, row.ended_at)
+        enc_u64_opt(mut b, row.total_calls)
+        enc_u64_opt(mut b, row.total_input_tokens)
+        enc_u64_opt(mut b, row.total_output_tokens)
+        enc_u64_opt(mut b, row.total_cache_read_tokens)
+        enc_real_opt(mut b, row.wall_seconds)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_RUNS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_runs(blob: [u8]) -> Option<Run> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Run { id: dec_text(mut r)?, agent_id: dec_text(mut r)?, session_id: dec_text(mut r)?, kind: dec_text(mut r)?, parent_run_id: dec_text_opt(mut r)?, brief: dec_text_opt(mut r)?, gateway_task_id: dec_text_opt(mut r)?, state: dec_text(mut r)?, error_code: dec_text_opt(mut r)?, started_at: dec_text_opt(mut r)?, ended_at: dec_text_opt(mut r)?, total_calls: dec_u64_opt(mut r)?, total_input_tokens: dec_u64_opt(mut r)?, total_output_tokens: dec_u64_opt(mut r)?, total_cache_read_tokens: dec_u64_opt(mut r)?, wall_seconds: dec_real_opt(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_runs(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_RUNS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_RUNS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_runs(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.runs.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_run_events(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_RUN_EVENTS)
+    if st != ST_OK { return st }
+    for row in db.run_events {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.run_id)
+        enc_u64(mut b, row.seq)
+        enc_text(mut b, row.type)
+        enc_text(mut b, row.data)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_RUN_EVENTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_run_events(blob: [u8]) -> Option<RunEvent> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(RunEvent { run_id: dec_text(mut r)?, seq: dec_u64(mut r)?, type: dec_text(mut r)?, data: dec_text(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_run_events(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_RUN_EVENTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_RUN_EVENTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_run_events(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.run_events.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_tool_calls(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_TOOL_CALLS)
+    if st != ST_OK { return st }
+    for row in db.tool_calls {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.run_id)
+        enc_u64(mut b, row.seq)
+        enc_text(mut b, row.command)
+        enc_text(mut b, row.outcome)
+        enc_i64_opt(mut b, row.exit_code)
+        enc_text_opt(mut b, row.output)
+        enc_text_opt(mut b, row.spill_path)
+        enc_text(mut b, row.started_at)
+        enc_text_opt(mut b, row.ended_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_TOOL_CALLS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_tool_calls(blob: [u8]) -> Option<ToolCall> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(ToolCall { id: dec_text(mut r)?, run_id: dec_text(mut r)?, seq: dec_u64(mut r)?, command: dec_text(mut r)?, outcome: dec_text(mut r)?, exit_code: dec_i64_opt(mut r)?, output: dec_text_opt(mut r)?, spill_path: dec_text_opt(mut r)?, started_at: dec_text(mut r)?, ended_at: dec_text_opt(mut r)? })
+}
+
+fn load_tool_calls(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_TOOL_CALLS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_TOOL_CALLS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_tool_calls(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.tool_calls.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_gw_contexts(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_CONTEXTS)
+    if st != ST_OK { return st }
+    for row in db.gw_contexts {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.context_id)
+        enc_text(mut b, row.agent_a_id)
+        enc_text(mut b, row.agent_b_id)
+        enc_u64(mut b, row.last_seq)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_GW_CONTEXTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_gw_contexts(blob: [u8]) -> Option<GwContext> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(GwContext { context_id: dec_text(mut r)?, agent_a_id: dec_text(mut r)?, agent_b_id: dec_text(mut r)?, last_seq: dec_u64(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_gw_contexts(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_GW_CONTEXTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_GW_CONTEXTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_gw_contexts(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.gw_contexts.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_gw_log(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_LOG)
+    if st != ST_OK { return st }
+    for row in db.gw_log {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.context_id)
+        enc_u64(mut b, row.seq)
+        enc_text(mut b, row.sender_agent_id)
+        enc_text(mut b, row.message_id)
+        enc_text_opt(mut b, row.task_id)
+        enc_text_opt(mut b, row.supersedes_message_id)
+        enc_text_opt(mut b, row.supersedes_task_id)
+        enc_text(mut b, row.body)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_GW_LOG, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_gw_log(blob: [u8]) -> Option<GwLog> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(GwLog { id: dec_text(mut r)?, context_id: dec_text(mut r)?, seq: dec_u64(mut r)?, sender_agent_id: dec_text(mut r)?, message_id: dec_text(mut r)?, task_id: dec_text_opt(mut r)?, supersedes_message_id: dec_text_opt(mut r)?, supersedes_task_id: dec_text_opt(mut r)?, body: dec_text(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_gw_log(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_GW_LOG) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_GW_LOG, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_gw_log(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.gw_log.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_gw_tasks(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_TASKS)
+    if st != ST_OK { return st }
+    for row in db.gw_tasks {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.task_id)
+        enc_text(mut b, row.context_id)
+        enc_text(mut b, row.sender_agent_id)
+        enc_text(mut b, row.receiver_agent_id)
+        enc_text(mut b, row.state)
+        enc_text_opt(mut b, row.rejection_reason)
+        enc_text_opt(mut b, row.run_id)
+        enc_u64_opt(mut b, row.started_as_of_seq)
+        enc_bool(mut b, row.completed_under_superseded)
+        enc_text_opt(mut b, row.result)
+        enc_text(mut b, row.created_at)
+        enc_text(mut b, row.updated_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_GW_TASKS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_gw_tasks(blob: [u8]) -> Option<GwTask> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(GwTask { task_id: dec_text(mut r)?, context_id: dec_text(mut r)?, sender_agent_id: dec_text(mut r)?, receiver_agent_id: dec_text(mut r)?, state: dec_text(mut r)?, rejection_reason: dec_text_opt(mut r)?, run_id: dec_text_opt(mut r)?, started_as_of_seq: dec_u64_opt(mut r)?, completed_under_superseded: dec_bool(mut r)?, result: dec_text_opt(mut r)?, created_at: dec_text(mut r)?, updated_at: dec_text(mut r)? })
+}
+
+fn load_gw_tasks(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_GW_TASKS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_GW_TASKS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_gw_tasks(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.gw_tasks.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_gw_outbox(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_OUTBOX)
+    if st != ST_OK { return st }
+    for row in db.gw_outbox {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.context_id)
+        enc_text(mut b, row.sender_agent_id)
+        enc_text(mut b, row.message_id)
+        enc_text_opt(mut b, row.task_id)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_GW_OUTBOX, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_gw_outbox(blob: [u8]) -> Option<GwOutbox> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(GwOutbox { id: dec_text(mut r)?, context_id: dec_text(mut r)?, sender_agent_id: dec_text(mut r)?, message_id: dec_text(mut r)?, task_id: dec_text_opt(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_gw_outbox(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_GW_OUTBOX) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_GW_OUTBOX, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_gw_outbox(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.gw_outbox.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_gw_dedupe(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_DEDUPE)
+    if st != ST_OK { return st }
+    for row in db.gw_dedupe {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.sender_agent_id)
+        enc_text(mut b, row.receiver_agent_id)
+        enc_text(mut b, row.context_id)
+        enc_text(mut b, row.message_id)
+        enc_text_opt(mut b, row.task_id)
+        enc_text(mut b, row.body_hash)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_GW_DEDUPE, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_gw_dedupe(blob: [u8]) -> Option<GwDedupe> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(GwDedupe { sender_agent_id: dec_text(mut r)?, receiver_agent_id: dec_text(mut r)?, context_id: dec_text(mut r)?, message_id: dec_text(mut r)?, task_id: dec_text_opt(mut r)?, body_hash: dec_text(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_gw_dedupe(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_GW_DEDUPE) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_GW_DEDUPE, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_gw_dedupe(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.gw_dedupe.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_gw_delivery(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_DELIVERY)
+    if st != ST_OK { return st }
+    for row in db.gw_delivery {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.context_id)
+        enc_text(mut b, row.agent_id)
+        enc_u64(mut b, row.delivered_seq)
+        st = harness.StoreBridge.store_put(db.store_handle, T_GW_DELIVERY, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_gw_delivery(blob: [u8]) -> Option<GwDelivery> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(GwDelivery { context_id: dec_text(mut r)?, agent_id: dec_text(mut r)?, delivered_seq: dec_u64(mut r)? })
+}
+
+fn load_gw_delivery(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_GW_DELIVERY) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_GW_DELIVERY, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_gw_delivery(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.gw_delivery.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_gw_audit(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_AUDIT)
+    if st != ST_OK { return st }
+    for row in db.gw_audit {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text_opt(mut b, row.context_id)
+        enc_text_opt(mut b, row.sender_agent_id)
+        enc_text_opt(mut b, row.receiver_agent_id)
+        enc_text_opt(mut b, row.account_a_id)
+        enc_text_opt(mut b, row.account_b_id)
+        enc_u64_opt(mut b, row.seq)
+        enc_text_opt(mut b, row.message_id)
+        enc_text_opt(mut b, row.task_id)
+        enc_text(mut b, row.outcome)
+        enc_text_opt(mut b, row.rejection_reason)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_GW_AUDIT, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_gw_audit(blob: [u8]) -> Option<GwAudit> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(GwAudit { id: dec_text(mut r)?, context_id: dec_text_opt(mut r)?, sender_agent_id: dec_text_opt(mut r)?, receiver_agent_id: dec_text_opt(mut r)?, account_a_id: dec_text_opt(mut r)?, account_b_id: dec_text_opt(mut r)?, seq: dec_u64_opt(mut r)?, message_id: dec_text_opt(mut r)?, task_id: dec_text_opt(mut r)?, outcome: dec_text(mut r)?, rejection_reason: dec_text_opt(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_gw_audit(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_GW_AUDIT) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_GW_AUDIT, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_gw_audit(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.gw_audit.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_conn_requests(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONN_REQUESTS)
+    if st != ST_OK { return st }
+    for row in db.conn_requests {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.from_agent_id)
+        enc_text(mut b, row.to_agent_id)
+        enc_text_opt(mut b, row.note)
+        enc_text(mut b, row.state)
+        enc_text(mut b, row.created_at)
+        enc_text(mut b, row.expires_at)
+        enc_text_opt(mut b, row.decided_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_CONN_REQUESTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_conn_requests(blob: [u8]) -> Option<ConnRequest> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(ConnRequest { id: dec_text(mut r)?, from_agent_id: dec_text(mut r)?, to_agent_id: dec_text(mut r)?, note: dec_text_opt(mut r)?, state: dec_text(mut r)?, created_at: dec_text(mut r)?, expires_at: dec_text(mut r)?, decided_at: dec_text_opt(mut r)? })
+}
+
+fn load_conn_requests(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_CONN_REQUESTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_CONN_REQUESTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_conn_requests(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.conn_requests.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_connections(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONNECTIONS)
+    if st != ST_OK { return st }
+    for row in db.connections {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.agent_a_id)
+        enc_text(mut b, row.agent_b_id)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_CONNECTIONS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_connections(blob: [u8]) -> Option<Connection> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(Connection { id: dec_text(mut r)?, agent_a_id: dec_text(mut r)?, agent_b_id: dec_text(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_connections(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_CONNECTIONS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_CONNECTIONS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_connections(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.connections.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_conn_blocks(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONN_BLOCKS)
+    if st != ST_OK { return st }
+    for row in db.conn_blocks {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.blocking_agent_id)
+        enc_text(mut b, row.blocked_agent_id)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_CONN_BLOCKS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_conn_blocks(blob: [u8]) -> Option<ConnBlock> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(ConnBlock { id: dec_text(mut r)?, blocking_agent_id: dec_text(mut r)?, blocked_agent_id: dec_text(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_conn_blocks(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_CONN_BLOCKS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_CONN_BLOCKS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_conn_blocks(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.conn_blocks.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_feature_flags(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_FEATURE_FLAGS)
+    if st != ST_OK { return st }
+    for row in db.feature_flags {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.name)
+        enc_bool(mut b, row.enabled)
+        enc_u64(mut b, row.rollout_percent)
+        enc_text(mut b, row.updated_at)
+        enc_text(mut b, row.updated_by)
+        st = harness.StoreBridge.store_put(db.store_handle, T_FEATURE_FLAGS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_feature_flags(blob: [u8]) -> Option<FeatureFlag> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(FeatureFlag { name: dec_text(mut r)?, enabled: dec_bool(mut r)?, rollout_percent: dec_u64(mut r)?, updated_at: dec_text(mut r)?, updated_by: dec_text(mut r)? })
+}
+
+fn load_feature_flags(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_FEATURE_FLAGS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_FEATURE_FLAGS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_feature_flags(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.feature_flags.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_flag_changes(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_FLAG_CHANGES)
+    if st != ST_OK { return st }
+    for row in db.flag_changes {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.flag_name)
+        enc_text(mut b, row.old_value)
+        enc_text(mut b, row.new_value)
+        enc_text(mut b, row.changed_by)
+        enc_text(mut b, row.changed_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_FLAG_CHANGES, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_flag_changes(blob: [u8]) -> Option<FlagChange> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(FlagChange { id: dec_text(mut r)?, flag_name: dec_text(mut r)?, old_value: dec_text(mut r)?, new_value: dec_text(mut r)?, changed_by: dec_text(mut r)?, changed_at: dec_text(mut r)? })
+}
+
+fn load_flag_changes(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_FLAG_CHANGES) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_FLAG_CHANGES, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_flag_changes(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.flag_changes.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_config(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONFIG)
+    if st != ST_OK { return st }
+    for row in db.config {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.key)
+        enc_text(mut b, row.value)
+        enc_text(mut b, row.updated_at)
+        enc_text(mut b, row.updated_by)
+        st = harness.StoreBridge.store_put(db.store_handle, T_CONFIG, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_config(blob: [u8]) -> Option<ConfigRow> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(ConfigRow { key: dec_text(mut r)?, value: dec_text(mut r)?, updated_at: dec_text(mut r)?, updated_by: dec_text(mut r)? })
+}
+
+fn load_config(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_CONFIG) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_CONFIG, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_config(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.config.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_model_calls(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_MODEL_CALLS)
+    if st != ST_OK { return st }
+    for row in db.model_calls {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.run_id)
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.account_id)
+        enc_bool(mut b, row.is_retry)
+        enc_text(mut b, row.model)
+        enc_u64(mut b, row.input_tokens)
+        enc_u64(mut b, row.output_tokens)
+        enc_u64(mut b, row.cache_read_tokens)
+        enc_u64(mut b, row.cache_miss_tokens)
+        enc_bool(mut b, row.cache_reported)
+        enc_u64(mut b, row.latency_ms)
+        enc_text(mut b, row.created_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_MODEL_CALLS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_model_calls(blob: [u8]) -> Option<ModelCall> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(ModelCall { id: dec_text(mut r)?, run_id: dec_text(mut r)?, agent_id: dec_text(mut r)?, account_id: dec_text(mut r)?, is_retry: dec_bool(mut r)?, model: dec_text(mut r)?, input_tokens: dec_u64(mut r)?, output_tokens: dec_u64(mut r)?, cache_read_tokens: dec_u64(mut r)?, cache_miss_tokens: dec_u64(mut r)?, cache_reported: dec_bool(mut r)?, latency_ms: dec_u64(mut r)?, created_at: dec_text(mut r)? })
+}
+
+fn load_model_calls(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_MODEL_CALLS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_MODEL_CALLS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_model_calls(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.model_calls.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_mcp_servers(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_MCP_SERVERS)
+    if st != ST_OK { return st }
+    for row in db.mcp_servers {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.server_name)
+        enc_text(mut b, row.pinned_version)
+        enc_text(mut b, row.tool_list_hash)
+        enc_text(mut b, row.enabled_toolsets)
+        enc_text(mut b, row.state)
+        enc_text_opt(mut b, row.credential_secret_ref)
+        enc_text_opt(mut b, row.credential_rotated_at)
+        enc_text(mut b, row.updated_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_MCP_SERVERS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_mcp_servers(blob: [u8]) -> Option<McpServer> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(McpServer { agent_id: dec_text(mut r)?, server_name: dec_text(mut r)?, pinned_version: dec_text(mut r)?, tool_list_hash: dec_text(mut r)?, enabled_toolsets: dec_text(mut r)?, state: dec_text(mut r)?, credential_secret_ref: dec_text_opt(mut r)?, credential_rotated_at: dec_text_opt(mut r)?, updated_at: dec_text(mut r)? })
+}
+
+fn load_mcp_servers(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_MCP_SERVERS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_MCP_SERVERS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_mcp_servers(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.mcp_servers.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_skill_audits(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_SKILL_AUDITS)
+    if st != ST_OK { return st }
+    for row in db.skill_audits {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.skill_name)
+        enc_text(mut b, row.source_repo)
+        enc_text(mut b, row.path_in_repo)
+        enc_text(mut b, row.pinned_sha)
+        enc_text(mut b, row.auditor)
+        enc_text(mut b, row.audited_at)
+        enc_text(mut b, row.outcome)
+        enc_text(mut b, row.license)
+        enc_text(mut b, row.notes_and_strips)
+        enc_text(mut b, row.verification_notes)
+        st = harness.StoreBridge.store_put(db.store_handle, T_SKILL_AUDITS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_skill_audits(blob: [u8]) -> Option<SkillAudit> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(SkillAudit { id: dec_text(mut r)?, skill_name: dec_text(mut r)?, source_repo: dec_text(mut r)?, path_in_repo: dec_text(mut r)?, pinned_sha: dec_text(mut r)?, auditor: dec_text(mut r)?, audited_at: dec_text(mut r)?, outcome: dec_text(mut r)?, license: dec_text(mut r)?, notes_and_strips: dec_text(mut r)?, verification_notes: dec_text(mut r)? })
+}
+
+fn load_skill_audits(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_SKILL_AUDITS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_SKILL_AUDITS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_skill_audits(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.skill_audits.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_imported_skills(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_IMPORTED_SKILLS)
+    if st != ST_OK { return st }
+    for row in db.imported_skills {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.skill_name)
+        enc_text(mut b, row.audit_record_id)
+        enc_text(mut b, row.files_hash)
+        enc_text(mut b, row.imported_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_IMPORTED_SKILLS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_imported_skills(blob: [u8]) -> Option<ImportedSkill> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(ImportedSkill { id: dec_text(mut r)?, agent_id: dec_text(mut r)?, skill_name: dec_text(mut r)?, audit_record_id: dec_text(mut r)?, files_hash: dec_text(mut r)?, imported_at: dec_text(mut r)? })
+}
+
+fn load_imported_skills(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_IMPORTED_SKILLS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_IMPORTED_SKILLS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_imported_skills(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.imported_skills.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_host_grants(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_HOST_GRANTS)
+    if st != ST_OK { return st }
+    for row in db.host_grants {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.id)
+        enc_text(mut b, row.agent_id)
+        enc_text(mut b, row.host_account)
+        enc_text(mut b, row.key_fingerprint)
+        enc_text(mut b, row.granted_at)
+        enc_text_opt(mut b, row.revoked_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_HOST_GRANTS, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_host_grants(blob: [u8]) -> Option<HostGrant> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(HostGrant { id: dec_text(mut r)?, agent_id: dec_text(mut r)?, host_account: dec_text(mut r)?, key_fingerprint: dec_text(mut r)?, granted_at: dec_text(mut r)?, revoked_at: dec_text_opt(mut r)? })
+}
+
+fn load_host_grants(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_HOST_GRANTS) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_HOST_GRANTS, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_host_grants(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.host_grants.push(row)
+        i += 1
+    }
+    true
+}
+
+fn save_loop_states(db: Db) -> i32 needs { harness.StoreBridge } {
+    let st = harness.StoreBridge.store_clear(db.store_handle, T_LOOP_STATES)
+    if st != ST_OK { return st }
+    for row in db.loop_states {
+        let b = std.bytes.Bytes.new()
+        enc_text(mut b, row.agent_id)
+        enc_bool(mut b, row.dirty)
+        enc_text_opt(mut b, row.last_after_run_pass_at)
+        enc_text_opt(mut b, row.last_memory_pass_at)
+        enc_text_opt(mut b, row.last_dreaming_pass_at)
+        st = harness.StoreBridge.store_put(db.store_handle, T_LOOP_STATES, b.view_of())
+        if st != ST_OK { return st }
+    }
+    ST_OK
+}
+
+fn dec_row_loop_states(blob: [u8]) -> Option<LoopState> {
+    let r = std.bytes.Reader.new(blob)
+    .Some(LoopState { agent_id: dec_text(mut r)?, dirty: dec_bool(mut r)?, last_after_run_pass_at: dec_text_opt(mut r)?, last_memory_pass_at: dec_text_opt(mut r)?, last_dreaming_pass_at: dec_text_opt(mut r)? })
+}
+
+fn load_loop_states(mut db: Db) -> bool needs { harness.StoreBridge } {
+    let n = match store_count_of(db, T_LOOP_STATES) { .Some(x) => x, .None => return false }
+    let i: u64 = 0
+    while i < n {
+        let raw = match store_get_row(db, T_LOOP_STATES, i) { .Some(x) => x, .None => return false }
+        let row = match dec_row_loop_states(raw.view_of()) { .Some(x) => x, .None => return false }
+        db.loop_states.push(row)
+        i += 1
+    }
+    true
+}
+
+fn load_all(mut db: Db) -> bool needs { harness.StoreBridge } {
+    if !load_accounts(mut db) { return false }
+    if !load_invites(mut db) { return false }
+    if !load_device_tokens(mut db) { return false }
+    if !load_router_keys(mut db) { return false }
+    if !load_agents(mut db) { return false }
+    if !load_vms(mut db) { return false }
+    if !load_vm_events(mut db) { return false }
+    if !load_snapshots(mut db) { return false }
+    if !load_sessions(mut db) { return false }
+    if !load_messages(mut db) { return false }
+    if !load_runs(mut db) { return false }
+    if !load_run_events(mut db) { return false }
+    if !load_tool_calls(mut db) { return false }
+    if !load_gw_contexts(mut db) { return false }
+    if !load_gw_log(mut db) { return false }
+    if !load_gw_tasks(mut db) { return false }
+    if !load_gw_outbox(mut db) { return false }
+    if !load_gw_dedupe(mut db) { return false }
+    if !load_gw_delivery(mut db) { return false }
+    if !load_gw_audit(mut db) { return false }
+    if !load_conn_requests(mut db) { return false }
+    if !load_connections(mut db) { return false }
+    if !load_conn_blocks(mut db) { return false }
+    if !load_feature_flags(mut db) { return false }
+    if !load_flag_changes(mut db) { return false }
+    if !load_config(mut db) { return false }
+    if !load_model_calls(mut db) { return false }
+    if !load_mcp_servers(mut db) { return false }
+    if !load_skill_audits(mut db) { return false }
+    if !load_imported_skills(mut db) { return false }
+    if !load_host_grants(mut db) { return false }
+    if !load_loop_states(mut db) { return false }
+    true
+}
+
+/// Open the store at `path` (the bridge creates and migrates a fresh
+/// database, or loads an existing one). A fresh database is seeded with
+/// the day-one flags and persisted before it is handed out. Any failure
+/// is a hard error: the harness refuses to start rather than fall back
+/// to memory.
+pub fn open_db(path: str, now: str) -> Db needs { harness.StoreBridge } fails { std.os.Errno } {
+    let out: Vec<u64> = [0, 0, 0]
+    let st = harness.StoreBridge.store_open(std.bytes.of_str(path), mut out.view_of_mut())
+    if st != ST_OK { fail std.os.Errno { code: 5 } }
+    let db = Db.blank()
+    db.store_handle = out[0]
+    db.id_counter = out[2]
+    if out[1] == 1 {
+        seed_day_one_flags(mut db, now)
+        persist_db(db)?
+    } else if !load_all(mut db) {
+        fail std.os.Errno { code: 5 }
+    }
+    db
+}
+
+/// Write the whole in-memory state back in one bridge transaction.
+/// No-op for an in-memory Db (store_handle 0, the tests' store).
+pub fn persist_db(db: Db) -> () needs { harness.StoreBridge } fails { std.os.Errno } {
+    if db.store_handle == 0 { return }
+    let st = harness.StoreBridge.store_begin(db.store_handle)
+    if st == ST_OK { st = harness.StoreBridge.store_put_counter(db.store_handle, db.id_counter) }
+    if st == ST_OK { st = save_accounts(db) }
+    if st == ST_OK { st = save_invites(db) }
+    if st == ST_OK { st = save_device_tokens(db) }
+    if st == ST_OK { st = save_router_keys(db) }
+    if st == ST_OK { st = save_agents(db) }
+    if st == ST_OK { st = save_vms(db) }
+    if st == ST_OK { st = save_vm_events(db) }
+    if st == ST_OK { st = save_snapshots(db) }
+    if st == ST_OK { st = save_sessions(db) }
+    if st == ST_OK { st = save_messages(db) }
+    if st == ST_OK { st = save_runs(db) }
+    if st == ST_OK { st = save_run_events(db) }
+    if st == ST_OK { st = save_tool_calls(db) }
+    if st == ST_OK { st = save_gw_contexts(db) }
+    if st == ST_OK { st = save_gw_log(db) }
+    if st == ST_OK { st = save_gw_tasks(db) }
+    if st == ST_OK { st = save_gw_outbox(db) }
+    if st == ST_OK { st = save_gw_dedupe(db) }
+    if st == ST_OK { st = save_gw_delivery(db) }
+    if st == ST_OK { st = save_gw_audit(db) }
+    if st == ST_OK { st = save_conn_requests(db) }
+    if st == ST_OK { st = save_connections(db) }
+    if st == ST_OK { st = save_conn_blocks(db) }
+    if st == ST_OK { st = save_feature_flags(db) }
+    if st == ST_OK { st = save_flag_changes(db) }
+    if st == ST_OK { st = save_config(db) }
+    if st == ST_OK { st = save_model_calls(db) }
+    if st == ST_OK { st = save_mcp_servers(db) }
+    if st == ST_OK { st = save_skill_audits(db) }
+    if st == ST_OK { st = save_imported_skills(db) }
+    if st == ST_OK { st = save_host_grants(db) }
+    if st == ST_OK { st = save_loop_states(db) }
+    if st == ST_OK { st = harness.StoreBridge.store_commit(db.store_handle) }
+    if st != ST_OK {
+        st = harness.StoreBridge.store_rollback(db.store_handle)
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+/// Close the store connection. Returns the bridge status (ST_OK for an
+/// in-memory Db, which has nothing to close).
+pub fn close_db(db: Db) -> i32 needs { harness.StoreBridge } {
+    if db.store_handle == 0 { return ST_OK }
+    harness.StoreBridge.store_close(db.store_handle)
+}
+
+/// Write a consistent snapshot of the database to `dest`, through
+/// SQLite's own backup mechanism in the bridge (never a raw copy of a
+/// live WAL pair). Returns the bridge status.
+pub fn backup_db(db: Db, dest: str) -> i32 needs { harness.StoreBridge } {
+    if db.store_handle == 0 { return -2 }
+    harness.StoreBridge.store_backup(db.store_handle, std.bytes.of_str(dest))
+}
+
+
+test "store persists across close and reopen" {
+    provide { harness.StoreBridge, harness.crypto.Bridge } {
+        // A fresh database file per run, under the package's own
+        // gitignored scratch dir; the bridge creates the directory
+        // (0700) and the file (0600) itself.
+        let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
+        let path = ".blood/store-test/harness-${suffix}.db"
+        let now = "2026-12-30T00:00:00Z"
+        let db = open_db(path, now)?
+        assert db.store_handle != 0
+        assert db.feature_flags.len() == 3
+        db.accounts.push(Account { id: "a1", username: "riley", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
+        db.id_counter = 7
+        persist_db(db)?
+        assert close_db(db) == ST_OK
+        let db2 = open_db(path, now)?
+        assert db2.store_handle != 0
+        assert db2.accounts.len() == 1
+        assert db2.accounts[0].username == "riley"
+        assert db2.id_counter == 7
+        assert db2.feature_flags.len() == 3
+        assert close_db(db2) == ST_OK
     }
 }

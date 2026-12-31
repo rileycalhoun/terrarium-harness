@@ -114,7 +114,7 @@ priv fn events_run_id(req: Request) -> Option<str> {
 /// Hold an events stream open: flush stored events as the engine emits
 /// them, heartbeat every 15 seconds, close after the terminal event has
 /// been flushed (contract: heartbeat and replay rules, section 11).
-priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: str, first: Response) needs { std.sys.Net, std.sys.Clock, harness.crypto.Bridge } {
+priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: str, first: Response) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, harness.crypto.Bridge, harness.StoreBridge } {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     let _ = try std.sys.Net.send(client, std.bytes.of_str(head))
     if !first.body.is_empty() { let _ = try std.sys.Net.send(client, std.bytes.of_str(first.body)) }
@@ -125,6 +125,7 @@ priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: s
     let last_beat = std.time.Timer.elapsed_ms(timer)
     loop {
         let _ = try pump(mut core, now_iso())
+        if (try persist_db(core.db)) is .Err(_) { std.sys.Stdio.eprintln("warning: failed to persist the store") }
         // Flush whatever the engine stored since the last flush.
         let .Some(ri) = run_idx(core.db, run_id) else { break }
         let run = core.db.runs[ri].clone()
@@ -145,7 +146,7 @@ priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: s
 }
 
 /// Answer one connection, then close it.
-priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net, std.sys.Clock, harness.crypto.Bridge } {
+priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, harness.crypto.Bridge, harness.StoreBridge } {
     defer std.sys.Net.close_quiet(move client)
     let req = read_request(client) catch { _ => return }
     let .Some(request) = req else { return }
@@ -164,10 +165,16 @@ priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net,
     }
     let _ = try write_response(client, resp)
     let _ = try pump(mut core, now_iso())
+    // shortcut: this persist (and the one in stream_events' loop) is
+    // the store's commit point: the whole state written back in one
+    // bridge transaction after the request's work, not write-through
+    // per mutation. See store.blood's persistence section for the
+    // upgrade path.
+    if (try persist_db(core.db)) is .Err(_) { std.sys.Stdio.eprintln("warning: failed to persist the store") }
 }
 
 /// Serve forever on `port`, one connection at a time.
-pub fn serve(mut core: Core, port: u16) needs { std.sys.Net, std.sys.Clock, harness.crypto.Bridge } fails { std.sys.IoError } {
+pub fn serve(mut core: Core, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, harness.crypto.Bridge, harness.StoreBridge } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     for _ in 0..std.u64.MAX {

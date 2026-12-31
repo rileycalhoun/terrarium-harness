@@ -15,3 +15,11 @@ argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "p
 blake3 = { version = "=1.8.9", default-features = false, features = ["pure"] }
 getrandom = "=0.4.4"
 zeroize = "=1.9.2"
+# SQLite for the harness store (candidate B1, approved 2026-12-30; see
+# ~/workspace/terrarium/sqlite-vetting-case.md). "bundled" compiles the
+# SQLite amalgamation (C) into the bridge — the deliberate C approval in
+# that decision. "backup" is SQLite's own backup API, the named backup
+# copy method. load_extension is never enabled: the bridge exposes no
+# extension-loading surface.
+rusqlite = { version = "=0.44.0", features = ["bundled", "backup"] }
+libsqlite3-sys = { version = "=0.41.0", features = ["bundled"] }

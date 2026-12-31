@@ -23,10 +23,12 @@ the VM lifecycle, and the agent-to-agent gateway.
 - `crypto.blood` — the thin wrapper over the Rust bridge: password
   hashing (argon2id, PHC format), token hashing, cohort bucketing. All
   cryptography runs in the bridge, not Blood std (see `bridge/`).
-- `bridge/` — the Rust crypto bridge: a small static library with a
-  narrow C ABI (argon2id, BLAKE3, OS entropy), vetted and approved as
-  five crate cases. Its README carries the ABI, the build order, and
-  the audit conditions.
+- `bridge/` — the Rust bridge: a small static library with a narrow
+  C ABI. It carries all cryptography (argon2id, BLAKE3, OS entropy),
+  vetted and approved as five crate cases, and the SQLite store
+  (rusqlite with the bundled amalgamation, candidate B1, approved
+  2026-12-30). Its README carries the ABI, the build order, and the
+  audit conditions for both halves.
 - `stubs.blood` — the model-call and VM boundaries. No real model router
   or Firecracker integration yet; the stubs drive every state transition
   the API and statuses depend on.
@@ -35,13 +37,27 @@ the VM lifecycle, and the agent-to-agent gateway.
 
 ## Persistence today
 
-The store is in-memory behind the interface in `store.blood`; rows live as
-long as the process does. The SQLite schema is ready in `migrations/`, but
-the SQLite binding itself is external code, and under the project's
-Blood-first rule no external dependency is implemented until it has been
-vetted and approved. The same rule is why the server speaks plain HTTP
-locally for now: TLS arrives with a vetted package, and the core stays
-transport-agnostic until then.
+The store is SQLite, inside the Rust bridge (candidate B1 in
+`~/workspace/terrarium/sqlite-vetting-case.md`, audited in
+`security-review-sqlite-case-2026-12-30.md`, approved by Riley
+2026-12-30). `store.blood`'s interface is unchanged: the engine,
+gateway, and API still work on the in-memory row vectors, `open_db`
+loads every table from SQLite at startup, and `persist_db` writes the
+whole state back in one bridge transaction at the server's commit
+points (after each request's pumps, and inside the events-stream
+loop). No SQL text crosses the FFI; the bridge exports the store's own
+operations with fixed parameterised statements. The database file is
+named by `TERRARIUM_DB_PATH` (default `data/harness.db`), created with
+directory 0700 and file 0600 permissions and checked on every open;
+WAL journal mode, synchronous FULL, a 5,000 ms busy timeout, foreign
+keys on, and an integrity check at open are all set and verified in
+the bridge. A failed open is a hard startup failure: there is no
+fallback to the in-memory store (which remains only as the tests'
+store, behind a zero handle). Backups go through `backup_db`, which
+uses SQLite's own backup mechanism, never a raw copy of a live WAL
+pair. The migration in `migrations/` runs at first open. TLS is still
+a later phase: the server speaks plain HTTP locally for now, and the
+core stays transport-agnostic until then.
 
 ## Build and test
 

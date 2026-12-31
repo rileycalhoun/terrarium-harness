@@ -51,12 +51,15 @@ named by `TERRARIUM_DB_PATH` (default `data/harness.db`), created with
 directory 0700 and file 0600 permissions and checked on every open;
 WAL journal mode, synchronous FULL, a 5,000 ms busy timeout, foreign
 keys on, and an integrity check at open are all set and verified in
-the bridge. A failed open is a hard startup failure: there is no
-fallback to the in-memory store (which remains only as the tests'
-store, behind a zero handle). Backups go through `backup_db`, which
-uses SQLite's own backup mechanism, never a raw copy of a live WAL
-pair. The migration in `migrations/` runs at first open. TLS is still
-a later phase: the server speaks plain HTTP locally for now, and the
+the bridge. The schema's closed state, kind, and outcome columns carry
+CHECK constraints with schema.md's exact value sets, so an out-of-set
+value is rejected by the database itself. Invite codes are stored only
+as hashes, like device tokens. A failed open is a hard startup
+failure: there is no fallback to the in-memory store (which remains
+only as the tests' store, behind a zero handle). Backups go through
+`backup_db`, which uses SQLite's own backup mechanism, never a raw
+copy of a live WAL pair. The migration in `migrations/` runs at first
+open. TLS is still a later phase: the server speaks plain HTTP locally for now, and the
 core stays transport-agnostic until then.
 
 ## Build and test

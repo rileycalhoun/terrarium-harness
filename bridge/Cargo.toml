@@ -1,0 +1,17 @@
+[package]
+name = "terrarium-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+name = "terrarium_bridge"
+
+[profile.release]
+panic = "unwind"
+
+[dependencies]
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+blake3 = { version = "=1.8.9", default-features = false, features = ["pure"] }
+getrandom = "=0.4.4"
+zeroize = "=1.9.2"

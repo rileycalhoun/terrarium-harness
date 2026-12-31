@@ -3,7 +3,8 @@ namespace harness
 /// The harness service entry: seed one invite code, build the core, and
 /// serve. Configuration is environment only: PORT (default 8080) and
 /// TERRARIUM_INVITE (default "dev-invite", for local use only).
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+  provide { harness.crypto.Bridge } {
     try {
         let port_text = std.sys.Env.var("PORT") ?? "8080"
         let port = (std.num.parse_u64(port_text) catch { _ => 8080 }).to_u16()
@@ -17,4 +18,5 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.
         std.sys.IoError { .. } => 1,
         std.os.Errno { .. } => 1,
     }
+  }
 }

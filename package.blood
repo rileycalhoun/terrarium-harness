@@ -2,4 +2,8 @@ Package {
     name: "harness"
     version: "0.1.0"
     entry: "harness.main"
+    ffi: Ffi {
+        symbols: ["tb_blake3", "tb_random", "tb_password_hash", "tb_password_verify"]
+        linux: Link { libs: ["terrarium_bridge"], lib_dirs: ["bridge/target/release"] }
+    }
 }

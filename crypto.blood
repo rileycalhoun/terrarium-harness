@@ -1,5 +1,23 @@
 namespace harness.crypto
 
+// All cryptography in the harness goes through the Rust bridge in
+// bridge/ (libterrarium_bridge), per Riley's direction that Blood's
+// unaudited std crypto not be used: argon2id password hashing, BLAKE3,
+// and OS entropy. The bridge design and audit are in
+// ~/workspace/terrarium/rust-bridge-design.md and
+// security-review-rust-bridge-2026-12-30.md. This file is the thin
+// Blood-side wrapper: it validates lengths and statuses and keeps the
+// signatures the rest of the core already calls. A bridge failure is a
+// hard error here, never a fallback to std.crypto (there is none left
+// in this file).
+
+extern service Bridge {
+    fn blake3(data: [u8], mut out: [u8]) -> i32 = "tb_blake3"
+    fn random(mut out: [u8]) -> i32 = "tb_random"
+    fn password_hash(pw: [u8], salt: [u8], mem_kib: u32, iter: u32, par: u32, hash_len: u32, mut out: [u8], mut out_written: [u64]) -> i32 = "tb_password_hash"
+    fn password_verify(pw: [u8], stored: [u8]) -> i32 = "tb_password_verify"
+}
+
 /// Lowercase hex for a byte slice.
 pub fn hex(bytes: [u8]) -> str {
     let digits = "0123456789abcdef"
@@ -11,99 +29,87 @@ pub fn hex(bytes: [u8]) -> str {
     out
 }
 
+/// BLAKE3 digest bytes through the bridge; .None on bridge failure.
+priv fn blake3(bytes: [u8]) -> Option<Vec<u8>> needs { harness.crypto.Bridge } {
+    let out: Vec<u8> = []
+    for _ in 0..32 { out.push(0) }
+    let status = Bridge.blake3(bytes, mut out.view_of_mut())
+    if status != 0 { return .None }
+    .Some(out)
+}
+
 /// BLAKE3 of bytes, as hex. Used for device-token hashes and body hashes:
 /// the inputs are high-entropy tokens or integrity checks, never passwords.
-pub fn hash_hex(bytes: [u8]) -> str {
-    hex(std.hash.blake3(bytes))
+/// On bridge failure this returns "": a value no real digest's hex can
+/// equal, so token and dedupe comparisons fail closed rather than match.
+pub fn hash_hex(bytes: [u8]) -> str needs { harness.crypto.Bridge } {
+    let .Some(digest) = blake3(bytes) else { return "" }
+    hex(digest.view_of())
 }
 
 /// Hash of a message body, for idempotency and gateway dedupe records.
-pub fn body_hash(body: str) -> str {
+pub fn body_hash(body: str) -> str needs { harness.crypto.Bridge } {
     hash_hex(std.bytes.of_str(body))
 }
 
-/// Random bytes from the Random service.
-pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
-    std.sys.Random.bytes(n)?
+/// Random bytes from the operating system's random source, through the
+/// bridge (getrandom). The bridge caps one call at 1,024 bytes.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    if n > 1024 { fail std.os.Errno { code: 22 } }
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(0) }
+    let status = Bridge.random(mut out.view_of_mut())
+    if status != 0 { fail std.os.Errno { code: 5 } }
+    out
 }
 
 /// A fresh bearer token: 32 random bytes, hex. Only its hash is stored.
-pub fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+pub fn new_token() -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     hex(random_bytes(32)?.view_of())
 }
 
-// Password hashing is argon2id from Blood's own std.crypto (RFC 9106 second
-// recommended parameter set: 16 MiB, 3 iterations, 4 lanes), stored in a
-// self-describing string: argon2id$<mem_kib>$<iter>$<par>$<salt hex>$<hash hex>.
-// std.crypto is pre-alpha and unaudited (see the Blood skill); that caveat is
-// recorded in the build report, and this is the only password home (schema.md).
+// Password hashing is argon2id through the Rust bridge (the audited
+// RustCrypto implementation), RFC 9106 second recommended parameter
+// set: 16 MiB, 3 iterations, 4 lanes, 32-byte output. The stored format
+// is the PHC string the bridge returns:
+// $argon2id$v=19$m=16384,t=3,p=4$<salt b64>$<hash b64>
+// This is the password's only home (schema.md). Hashes written by the
+// pre-bridge placeholder format (argon2id$<mem>$<iter>$<par>$<salt
+// hex>$<hash hex>) are not migrated and simply do not verify.
 
 const PW_MEM_KIB: u32 = 16384
 const PW_ITER: u32 = 3
 const PW_PAR: u32 = 4
-const PW_OUT: u64 = 32
+const PW_OUT: u32 = 32
 
-/// Hash a password with a fresh random salt.
-pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+/// Hash a password with a fresh random salt. The salt is 16 bytes drawn
+/// through the bridge's random operation on every call, never reused or
+/// derived; the bridge never generates a salt of its own.
+pub fn hash_password(password: str) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let salt = random_bytes(16)?
-    let h = std.crypto.argon2id(std.bytes.of_str(password), salt.view_of(), PW_MEM_KIB, PW_ITER, PW_PAR, PW_OUT) catch {
-        _ => return "argon2id$$failed"
-    }
-    let out = "argon2id"
-    out.push("$")
-    std.text.push_u64(mut out, PW_MEM_KIB.to_u64())
-    out.push("$")
-    std.text.push_u64(mut out, PW_ITER.to_u64())
-    out.push("$")
-    std.text.push_u64(mut out, PW_PAR.to_u64())
-    out.push("$")
-    out.push(hex(salt.view_of()))
-    out.push("$")
-    out.push(hex(h.view_of()))
-    out
-}
-
-/// Parse hex back to bytes; empty on malformed input.
-priv fn unhex(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
-    if s.len() % 2 != 0 { return out }
-    let digits = "0123456789abcdef"
-    let i: u64 = 0
-    while i < s.len() {
-        let hi = digits.find(s[i..i + 1]) catch { _ => return [] }
-        let lo = digits.find(s[i + 1..i + 2]) catch { _ => return [] }
-        out.push(((hi << 4) | lo).to_u8())
-        i += 2
-    }
-    out
+    for _ in 0..256 { out.push(0) }
+    let written: Vec<u64> = [0]
+    let status = Bridge.password_hash(std.bytes.of_str(password), salt.view_of(), PW_MEM_KIB, PW_ITER, PW_PAR, PW_OUT, mut out.view_of_mut(), mut written.view_of_mut())
+    if status != 0 { fail std.os.Errno { code: 5 } }
+    std.text.from_utf8_slice(out.view_of()[0..written[0]]) catch { _ => fail std.os.Errno { code: 5 } }
 }
 
-/// Check a password against a stored hash_password string.
-pub fn verify_password(password: str, stored: str) -> bool {
-    let parts = stored.split("$")
-    if parts.len() != 6 { return false }
-    if parts[0] != "argon2id" { return false }
-    let mem = std.num.parse_u64(parts[1]) catch { _ => return false }
-    let iter = std.num.parse_u64(parts[2]) catch { _ => return false }
-    let par = std.num.parse_u64(parts[3]) catch { _ => return false }
-    let salt = unhex(parts[4])
-    let want = unhex(parts[5])
-    if salt.is_empty() || want.is_empty() { return false }
-    let got = std.crypto.argon2id(std.bytes.of_str(password), salt.view_of(), mem.to_u32(), iter.to_u32(), par.to_u32(), want.len()) catch {
-        _ => return false
-    }
-    if got.len() != want.len() { return false }
-    let diff: u8 = 0
-    for i in 0..got.len() {
-        diff |= got[i] ^ want[i]
-    }
-    diff == 0
+/// Check a password against a stored PHC string. The comparison happens
+/// inside the bridge (constant-time, in the argon2 stack's verify path);
+/// any bridge error, malformed stored string, or over-ceiling parameter
+/// in it answers as no match.
+pub fn verify_password(password: str, stored: str) -> bool needs { harness.crypto.Bridge } {
+    Bridge.password_verify(std.bytes.of_str(password), std.bytes.of_str(stored)) == 1
 }
 
 /// A stable 0..99 bucket for an account ID: the rollout cohort hash
 /// (schema.md, section 32). First 8 BLAKE3 bytes, little-endian, mod 100.
-pub fn cohort_bucket(account_id: str) -> u64 {
-    let h = std.hash.blake3(std.bytes.of_str(account_id))
+/// On bridge failure the bucket is 0; rollout percentages in v1 are 100
+/// or 0, so a failed hash cannot wrongly include or exclude an account
+/// beyond what the flag's own setting already says at 100.
+pub fn cohort_bucket(account_id: str) -> u64 needs { harness.crypto.Bridge } {
+    let .Some(h) = blake3(std.bytes.of_str(account_id)) else { return 0 }
     let v: u64 = 0
     let i: u64 = 0
     while i < 8 {
@@ -114,17 +120,20 @@ pub fn cohort_bucket(account_id: str) -> u64 {
 }
 
 test "hex and hash" {
-    assert hex([0xabu8, 0x0f]) == "ab0f"
-    assert body_hash("hello") == body_hash("hello")
-    assert body_hash("hello") != body_hash("hellp")
-    assert cohort_bucket("acct-1") < 100
-    assert cohort_bucket("acct-1") == cohort_bucket("acct-1")
+    provide { harness.crypto.Bridge } {
+        assert hex([0xabu8, 0x0f]) == "ab0f"
+        assert body_hash("hello") == "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
+        assert body_hash("hello") == body_hash("hello")
+        assert body_hash("hello") != body_hash("hellp")
+        assert cohort_bucket("acct-1") < 100
+        assert cohort_bucket("acct-1") == cohort_bucket("acct-1")
+    }
 }
 
 test "password roundtrip" {
-    provide { std.sys.Random.Fixed } {
+    provide { harness.crypto.Bridge } {
         let stored = hash_password("correct horse")?
-        assert stored.starts_with("argon2id$16384$3$4$")
+        assert stored.starts_with("$$argon2id$$v=19$$m=16384,t=3,p=4$$")
         assert verify_password("correct horse", stored)
         assert !verify_password("wrong horse", stored)
         assert !verify_password("correct horse", "garbage")
@@ -133,7 +142,7 @@ test "password roundtrip" {
 }
 
 test "tokens differ across calls" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let a = new_token()?
         let b = new_token()?
         assert a.len() == 64

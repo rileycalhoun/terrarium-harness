@@ -1,0 +1,8 @@
+Package {
+    name: "spike"
+    entry: "spike.main"
+    ffi: Ffi {
+        symbols: ["spike_reverse", "spike_panic"]
+        linux: Link { libs: ["spikelib"], lib_dirs: ["lib"] }
+    }
+}

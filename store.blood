@@ -407,9 +407,9 @@ pub fn Db.new(now: str) -> Db {
     db
 }
 
-/// Mint an opaque ID. Random bytes plus a per-database counter, hashed, so
-/// IDs are unique even under a deterministic test Random layer.
-pub fn new_id(mut db: Db) -> str needs { std.sys.Random } fails { std.os.Errno } {
+/// Mint an opaque ID. Bridge random bytes plus a per-database counter, hashed, so
+/// IDs stay unique through the counter even if the entropy repeats.
+pub fn new_id(mut db: Db) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     db.id_counter += 1
     let seed = harness.crypto.random_bytes(16)?
     let material = std.bytes.Bytes.new()
@@ -575,7 +575,7 @@ pub fn flag_idx(db: Db, name: str) -> Option<u64> {
 /// A flag's effective state for one account: the row's enabled bit, the
 /// first-stage override, then the stable-hash cohort (sections 11, 32).
 /// A flag with no row is a day-one flag nobody has turned off: on.
-pub fn flag_on(db: Db, account: Account, name: str) -> bool {
+pub fn flag_on(db: Db, account: Account, name: str) -> bool needs { harness.crypto.Bridge } {
     let .Some(i) = flag_idx(db, name) else { return true }
     let f = db.feature_flags[i]
     if !f.enabled { return false }
@@ -584,7 +584,7 @@ pub fn flag_on(db: Db, account: Account, name: str) -> bool {
 }
 
 /// Set a flag and log the flip (section 32). Host-side only; no API endpoint.
-pub fn set_flag(mut db: Db, name: str, enabled: bool, rollout_percent: u64, by: str, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+pub fn set_flag(mut db: Db, name: str, enabled: bool, rollout_percent: u64, by: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let old = match flag_idx(db, name) {
         .Some(i) => "${db.feature_flags[i].enabled}/${db.feature_flags[i].rollout_percent}",
         .None => "absent",
@@ -628,7 +628,7 @@ pub fn maintenance_on(db: Db) -> bool {
 }
 
 /// Record a VM lifecycle event (section 04).
-pub fn vm_event(mut db: Db, agent_id: str, event: str, detail: Option<str>, now: str) needs { std.sys.Random } fails { std.os.Errno } {
+pub fn vm_event(mut db: Db, agent_id: str, event: str, detail: Option<str>, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let id = new_id(mut db)?
     db.vm_events.push(VmEvent { id: id, agent_id: agent_id.clone(), event: event.clone(), detail: detail.clone(), duration_ms: .None, fc_memory_bytes: .None, created_at: now.clone() })
 }
@@ -718,17 +718,19 @@ pub fn delete_account(mut db: Db, account_id: str) {
 }
 
 test "seeded flags are on" {
-    let db = Db.new("2026-12-30T00:00:00Z")
-    let acct = Account { id: "a1", username: "u", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: "2026-12-30T00:00:00Z" }
-    assert flag_on(db, acct, "cross_account_connections")
-    assert flag_on(db, acct, "browser_automation")
-    assert flag_on(db, acct, "host_deploy")
-    assert flag_on(db, acct, "some_future_flag")
-    assert !maintenance_on(db)
+    provide { harness.crypto.Bridge } {
+        let db = Db.new("2026-12-30T00:00:00Z")
+        let acct = Account { id: "a1", username: "u", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: "2026-12-30T00:00:00Z" }
+        assert flag_on(db, acct, "cross_account_connections")
+        assert flag_on(db, acct, "browser_automation")
+        assert flag_on(db, acct, "host_deploy")
+        assert flag_on(db, acct, "some_future_flag")
+        assert !maintenance_on(db)
+    }
 }
 
 test "ids are unique" {
-    provide { std.sys.Random.Fixed } {
+    provide { harness.crypto.Bridge } {
         let db = Db.new("2026-12-30T00:00:00Z")
         let a = new_id(mut db)?
         let b = new_id(mut db)?

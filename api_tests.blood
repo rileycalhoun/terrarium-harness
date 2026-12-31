@@ -5,7 +5,7 @@ namespace harness
 
 const T0: str = "2026-12-30T10:00:00Z"
 
-priv fn call(mut core: Core, method: str, raw_path: str, body: str, token: str, version: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+priv fn call(mut core: Core, method: str, raw_path: str, body: str, token: str, version: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let headers: Vec<Header> = []
     if !token.is_empty() { headers.push(Header { name: "authorization", value: "Bearer $token" }) }
     if !version.is_empty() { headers.push(Header { name: "x-app-version", value: version.clone() }) }
@@ -14,14 +14,14 @@ priv fn call(mut core: Core, method: str, raw_path: str, body: str, token: str, 
     handle(mut core, Request { method: method.clone(), path: path, query: query, headers: headers, body: body.clone() }, T0)?
 }
 
-priv fn fresh() -> Core needs { std.sys.Random } fails { std.os.Errno } {
+priv fn fresh() -> Core needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let core = Core.new(T0)
     seed_invite(mut core, "inv-1", T0)?
     core
 }
 
 /// Sign up and return (account_id, device_token) parsed out of the body.
-priv fn do_signup(mut core: Core, email: str, password: str) -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+priv fn do_signup(mut core: Core, email: str, password: str) -> (str, str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let resp = call(mut core, "POST", "/accounts", "{\"invite_code\":\"inv-1\",\"email\":\"$email\",\"password\":\"$password\"}", "", "")?
     assert resp.status == 201
     let acct = resp.body.split("\"account_id\":\"")[1].split("\"")[0].clone()
@@ -29,22 +29,22 @@ priv fn do_signup(mut core: Core, email: str, password: str) -> (str, str) needs
     (acct, token)
 }
 
-priv fn hire_ok(mut core: Core, token: str, name: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+priv fn hire_ok(mut core: Core, token: str, name: str) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let resp = call(mut core, "POST", "/agents", "{\"name\":\"$name\",\"role\":\"helper\"}", token, "")?
     assert resp.status == 201
     resp.body.split("\"id\":\"")[1].split("\"")[0].clone()
 }
 
-priv fn send_ok(mut core: Core, token: str, agent_id: str, text: str, key: str) -> Response needs { std.sys.Random } fails { std.os.Errno } {
+priv fn send_ok(mut core: Core, token: str, agent_id: str, text: str, key: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
     call(mut core, "POST", "/agents/$agent_id/messages", "{\"text\":\"$text\",\"client_key\":\"$key\"}", token, "")?
 }
 
-priv fn pump_n(mut core: Core, n: u64) needs { std.sys.Random } fails { std.os.Errno } {
+priv fn pump_n(mut core: Core, n: u64) needs { harness.crypto.Bridge } fails { std.os.Errno } {
     for _ in 0..n { pump(mut core, T0)? }
 }
 
 test "signup, login, logout, token revocation" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw-one")?
         let agents = call(mut core, "GET", "/agents", "", token.clone(), "")?
@@ -72,7 +72,7 @@ test "signup, login, logout, token revocation" {
 }
 
 test "invite codes are single-use and required" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let no_invite = call(mut core, "POST", "/accounts", "{\"invite_code\":\"wrong\",\"email\":\"x@example.com\",\"password\":\"pw\"}", "", "")?
         assert no_invite.status == 403
@@ -89,7 +89,7 @@ test "invite codes are single-use and required" {
 }
 
 test "hire, list, duplicate name, cross-account hiding" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token_a) = do_signup(mut core, "a@example.com", "pw")?
         seed_invite(mut core, "inv-2", T0)?
@@ -112,7 +112,7 @@ test "hire, list, duplicate name, cross-account hiding" {
 }
 
 test "a send runs to completion and lands in history" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -149,7 +149,7 @@ test "a send runs to completion and lands in history" {
 }
 
 test "idempotent sends and the conflict rule" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -168,7 +168,7 @@ test "idempotent sends and the conflict rule" {
 }
 
 test "queueing: one run at a time, in send order" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -192,7 +192,7 @@ test "queueing: one run at a time, in send order" {
 }
 
 test "the one-retry rule for model calls" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -223,7 +223,7 @@ test "the one-retry rule for model calls" {
 }
 
 test "stop ends a run and keeps the queue" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -250,7 +250,7 @@ test "stop ends a run and keeps the queue" {
 }
 
 test "maintenance pauses new runs, history stays readable" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -267,7 +267,7 @@ test "maintenance pauses new runs, history stays readable" {
 }
 
 test "minimum version is a total block" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -292,7 +292,7 @@ test "minimum version is a total block" {
 }
 
 test "message size limits" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -308,7 +308,7 @@ test "message size limits" {
 }
 
 test "live replay honours Last-Event-ID" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -327,7 +327,7 @@ test "live replay honours Last-Event-ID" {
 }
 
 test "password change revokes every token" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (acct, token1) = do_signup(mut core, "a@example.com", "pw-old")?
         let login = call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-old\"}", "", "")?
@@ -341,7 +341,7 @@ test "password change revokes every token" {
 }
 
 test "delete agent removes it everywhere" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?
@@ -359,7 +359,7 @@ test "delete agent removes it everywhere" {
 }
 
 test "flags flip at run start, never mid-run" {
-    provide { std.sys.Random.Live } {
+    provide { harness.crypto.Bridge } {
         let core = fresh()?
         let (_, token) = do_signup(mut core, "a@example.com", "pw")?
         let agent = hire_ok(mut core, token.clone(), "rex")?

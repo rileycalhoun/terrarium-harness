@@ -1,0 +1,41 @@
+namespace spike
+
+extern service Spike {
+    fn reverse(data: [u8], mut out: [u8], mut out_len: [u64]) -> i32 = "spike_reverse"
+    fn panic_probe() -> i32 = "spike_panic"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+  provide { spike.Spike } {
+    try {
+        // Happy path: reverse "hello" through the FFI boundary.
+        let input = std.bytes.of_str("hello")
+        let out: Vec<u8> = []
+        for _ in 0..16 { out.push(0) }
+        let out_len: Vec<u64> = [0]
+        let status = Spike.reverse(input, mut out.view_of_mut(), mut out_len.view_of_mut())
+        std.sys.Stdio.write_out("reverse status=$status out_len=${out_len[0]}\n")?
+        if status != 0 { return 1 }
+        if out_len[0] != 5 { return 2 }
+        let got = out.view_of()[0..5]
+        let want = std.bytes.of_str("olleh")
+        if got != want.view_of() { return 3 }
+
+        // Too-small buffer must be an error (-1), never a truncation.
+        let small: Vec<u8> = [0]
+        let status2 = Spike.reverse(input, mut small.view_of_mut(), mut out_len.view_of_mut())
+        std.sys.Stdio.write_out("small-buffer status=$status2\n")?
+        if status2 != -1 { return 4 }
+
+        // Forced panic inside the bridge: error status (-2), process alive.
+        let status3 = Spike.panic_probe()
+        std.sys.Stdio.write_out("panic status=$status3 (process alive)\n")?
+        if status3 != -2 { return 5 }
+
+        std.sys.Stdio.write_out("SPIKE OK\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 9,
+    }
+  }
+}

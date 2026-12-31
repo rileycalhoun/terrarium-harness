@@ -4,6 +4,6 @@ Package {
     entry: "harness.main"
     ffi: Ffi {
         symbols: ["tb_blake3", "tb_random", "tb_password_hash", "tb_password_verify", "tb_store_open", "tb_store_close", "tb_store_begin", "tb_store_commit", "tb_store_rollback", "tb_store_put_counter", "tb_store_clear", "tb_store_put", "tb_store_count", "tb_store_get", "tb_store_backup"]
-        linux: Link { libs: ["terrarium_bridge"], lib_dirs: ["bridge/target/release"] }
+        common: Link { libs: ["terrarium_bridge"], lib_dirs: ["bridge/target/release"] }
     }
 }

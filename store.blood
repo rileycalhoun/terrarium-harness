@@ -2386,9 +2386,19 @@ pub fn maybe_backup(mut core: Core, now: str) needs { harness.StoreBridge, std.s
     if core.db.store_handle == 0 || core.backup_dir.is_empty() { return }
     let today = backup_date(now)
     if core.last_backup_date == today { return }
+    // After a failure, retry at most once an hour (QA low note,
+    // PR #8): the night's copy is worth having late, but a persistent
+    // failure must not retry the full copy on every pump.
+    if !core.last_backup_attempt_failed_at.is_empty() {
+        let failed = std.time.parse_rfc3339(core.last_backup_attempt_failed_at.clone()) catch { _ => std.time.Timestamp { ns: 0 } }
+        let current = std.time.parse_rfc3339(now.clone()) catch { _ => std.time.Timestamp { ns: 0 } }
+        if current.ns - failed.ns < 3_600_000_000_000 { return }
+    }
     if run_backup(core.db, core.backup_dir.clone(), now) {
         core.last_backup_date = today
+        core.last_backup_attempt_failed_at = ""
     } else {
+        core.last_backup_attempt_failed_at = now.clone()
         std.sys.Stdio.eprintln("warning: the nightly backup failed; see the backup run record")
     }
 }

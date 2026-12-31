@@ -50,10 +50,25 @@ pub struct Core {
     /// on state it cannot make durable looks healthy while losing
     /// everything, which the SQLite case's fail-closed rule rejects.
     pub persist_failures: u64
+    /// The directory holding the nightly database backups, or ""
+    /// when backups are off (the in-memory store, the tests). Set by
+    /// main from the database path. Runtime state only: it is never
+    /// persisted, because it is derived from the database path.
+    pub backup_dir: str
+    /// The date (YYYY-MM-DD) of the last successful backup this
+    /// process took, or "" when it has taken none yet. Runtime state
+    /// only, like backup_dir.
+    pub last_backup_date: str
+    /// When the last backup attempt failed (ISO timestamp), or ""
+    /// when no attempt has failed since the last success. Bounds
+    /// retries after a failure to one attempt an hour, so a
+    /// persistent failure (a full disk) does not retry the full copy
+    /// on every pump. Runtime state only.
+    pub last_backup_attempt_failed_at: str
 }
 
 pub fn Core.new(now: str) -> Core {
-    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), run_flags: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0 }
+    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), run_flags: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0, backup_dir: "", last_backup_date: "", last_backup_attempt_failed_at: "" }
 }
 
 /// JSON-escape a string for hand-built response and event bodies.
@@ -574,6 +589,29 @@ pub fn stop_run(mut core: Core, run_id: str, now: str) -> Option<str> {
         return .Some("stopping")
     }
     .Some(state)
+}
+
+/// Startup reconciliation (section 01, startup step 3): a run left in a
+/// working state (running or stopping) by a previous shutdown is marked
+/// interrupted and never resumed. Its totals are rolled up as far as
+/// they go and its stored events are dropped, under the run-end
+/// coalescing discipline: a final message row, if one was written,
+/// stands. Queued runs are not active and are left alone; the pump
+/// starts them as usual. Called once from main after the store opens,
+/// before serving; a second call is a no-op. In-memory test cores see
+/// it only when a test calls it directly.
+pub fn reconcile_restart(mut core: Core, now: str) {
+    let live: Vec<str> = []
+    for r in core.db.runs {
+        if r.state == "running" || r.state == "stopping" { live.push(r.id.clone()) }
+    }
+    for run_id in live {
+        let .Some(ri) = run_idx(core.db, run_id) else { continue }
+        core.db.runs[ri].state = "interrupted"
+        core.db.runs[ri].ended_at = .Some(now.clone())
+        rollup_run(mut core.db, run_id)
+        coalesce(mut core.db, run_id)
+    }
 }
 
 /// The six agent statuses, derived from the run and VM records (section

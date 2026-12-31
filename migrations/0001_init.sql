@@ -21,7 +21,11 @@
 -- database that exists today is a disposable development fixture and no
 -- database yet exists that must survive an upgrade; user_version stays
 -- 1, existing fixture databases are recreated, and the first true
--- migration starts when a database must be preserved.
+-- migration starts when a database must be preserved. This is the last
+-- free in-place amendment: a version-1 database created before an
+-- amendment passes the bridge's version check without the amendment's
+-- constraints, so once any database matters, changes ship as numbered
+-- migrations only (Security Auditor note on PR #10).
 
 PRAGMA foreign_keys = ON;
 

@@ -1,14 +1,14 @@
 -- Terrarium harness database, migration 0001: the full schema from
 -- ~/workspace/terrarium/schema.md, transcribed as SQLite DDL.
 --
--- STATUS (2026-12-30): this file is the canonical target schema. The Blood
--- core in this package does NOT execute it yet: Blood's SQLite bindings
--- (pkg/bsqlite, pkg/sql) are fetched external packages and, under Riley's
--- Blood-first rule, may not be implemented until vetted by an agent and
--- approved by Riley. Until then the core keeps the same tables, constraints
--- and access patterns in a pure-Blood in-memory store behind the store
--- interface (see store.blood), and this migration is what that store's
--- tables mirror, column for column.
+-- STATUS (2026-12-30): this file is the canonical schema, and it is
+-- live: the Rust bridge (bridge/src/store.rs, rusqlite with the bundled
+-- amalgamation, candidate B1 approved by Riley after the vetting case
+-- and audit in ~/workspace/terrarium/) embeds it and executes it at
+-- first open of the store database, then sets user_version = 1. The
+-- bridge's static column definitions mirror these tables column for
+-- column, and a bridge cargo test fails if the two ever drift. The
+-- Blood store's row types (store.blood) mirror the same columns.
 --
 -- Conventions: IDs are opaque TEXT minted by the harness; times are UTC
 -- ISO 8601 TEXT; delete really deletes, so foreign keys cascade from the

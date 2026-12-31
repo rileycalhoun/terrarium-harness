@@ -42,6 +42,11 @@ pub const TB_ERR_CEILING: i32 = -3;
 pub const TB_ERR_RANDOM: i32 = -4;
 pub const TB_ERR_PANIC: i32 = -5;
 pub const TB_ERR_INTERNAL: i32 = -6;
+// Store statuses (see store.rs).
+pub const TB_ERR_PERM: i32 = -7;
+pub const TB_ERR_CORRUPT: i32 = -8;
+
+mod store;
 
 // Parameter ceilings (design item 3): rejected before computing, on the
 // hash and verify operations alike. Headroom above the RFC 9106 second
@@ -65,7 +70,7 @@ pub const MAX_HASH_LEN: u32 = 64;
 
 /// Install the silent panic hook once, then run `f` inside
 /// `catch_unwind`. Panic payloads are discarded, never logged.
-fn guard(f: impl FnOnce() -> i32) -> i32 {
+pub(crate) fn guard(f: impl FnOnce() -> i32) -> i32 {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         std::panic::set_hook(Box::new(|_| {}));
@@ -78,7 +83,7 @@ fn guard(f: impl FnOnce() -> i32) -> i32 {
 
 /// Borrow an input slice. A null pointer is only acceptable with a zero
 /// length (Blood passes `(NULL, 0)` for an empty slice).
-fn input<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+pub(crate) fn input<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if ptr.is_null() {
         if len == 0 {
             Some(&[])
@@ -91,7 +96,7 @@ fn input<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
 }
 
 /// Borrow an output slice. Same null rule as `input`.
-fn output<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+pub(crate) fn output<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
     if ptr.is_null() {
         if len == 0 {
             Some(&mut [])

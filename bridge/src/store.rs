@@ -882,6 +882,14 @@ mod tests {
         conn.execute_batch(MIGRATION).unwrap();
         assert_eq!(TABLES.len(), 32);
         for def in TABLES {
+            // The upsert's DO UPDATE SET list is the non-PK columns;
+            // an all-PK table would generate an empty SET. Pin the
+            // assumption here, where the definitions are verified.
+            assert!(
+                def.pk.len() < def.cols.len(),
+                "table {} is all primary key; the upsert has nothing to update",
+                def.name
+            );
             let mut stmt = conn
                 .prepare(&format!("PRAGMA table_info({})", def.name))
                 .unwrap();

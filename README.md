@@ -76,7 +76,12 @@ The bridge builds first: the Blood package links
 `bridge/target/release/libterrarium_bridge.a`.
 
 Run it locally with `PORT=8080 TERRARIUM_INVITE=<code> ./harness` after a
-build. Nothing here deploys anywhere yet.
+build. Nothing here deploys anywhere yet. The invite code is stored only
+as its hash, and the hash gives a leaked database no resistance beyond
+the code's own entropy: a human-chosen code is fine for a throwaway local
+instance, but any instance that leaves the operator's own machine must
+seed a generated code, token-strength (32 random bytes or the equivalent
+in a generated string), never a human-chosen one.
 
 ## Working in this repo
 

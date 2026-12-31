@@ -651,9 +651,14 @@ test "the connection surface follows the live flag while a run holds its snapsho
         assert conns.body.contains("\"connections\":[]")
         let list = call(mut core, "GET", "/agents", "", token_a.clone(), "")?
         assert list.body.contains("\"cross_account_connections\":false")
-        // The run's own send is still decided by its run-start snapshot.
+        // The run's own send: its sender side is decided by its
+        // run-start snapshot (on), but the receiver side is the
+        // receiver account's live value, which this global flip also
+        // turned off, so the send is refused. The gateway tests cover
+        // the cohort case where the receiver stays on and the same
+        // send is accepted on the snapshot.
         let out = gw_send(mut core, "", agent_a.clone(), agent_b.clone(), .None, "m1", "while you work", .None, T0)?
-        assert out is .Accepted { .. }
+        assert out is .Rejected { .. }
         let _ = run_id
     }
 }

@@ -817,6 +817,7 @@ extern service StoreBridge {
     fn store_put_counter(handle: u64, counter: u64) -> i32 = "tb_store_put_counter"
     fn store_clear(handle: u64, table: u64) -> i32 = "tb_store_clear"
     fn store_put(handle: u64, table: u64, row: [u8]) -> i32 = "tb_store_put"
+    fn store_delete(handle: u64, table: u64, key: [u8]) -> i32 = "tb_store_delete"
     fn store_count(handle: u64, table: u64, mut out: [u64]) -> i32 = "tb_store_count"
     fn store_get(handle: u64, table: u64, index: u64, mut out: [u8], mut written: [u64]) -> i32 = "tb_store_get"
     fn store_backup(handle: u64, dest: [u8]) -> i32 = "tb_store_backup"
@@ -2249,6 +2250,17 @@ pub fn close_db(db: Db) -> i32 needs { harness.StoreBridge } {
 pub fn backup_db(db: Db, dest: str) -> i32 needs { harness.StoreBridge } {
     if db.store_handle == 0 { return -2 }
     harness.StoreBridge.store_backup(db.store_handle, std.bytes.of_str(dest))
+}
+
+/// Delete one stored row by its primary key. `key` is the row
+/// encoding restricted to the table's key columns, in key order (the
+/// bridge README's store section). Deleting a key that does not exist
+/// is a successful no-op in the bridge. Returns the bridge status.
+/// Nothing calls this yet: GL-03 stage 2 (diff-based persist) is the
+/// consumer; stage 1 only lands the bridge export and this wrapper.
+pub fn store_delete(db: Db, table: u64, key: [u8]) -> i32 needs { harness.StoreBridge } {
+    if db.store_handle == 0 { return -2 }
+    harness.StoreBridge.store_delete(db.store_handle, table, key)
 }
 
 // ---------------------------------------------------------------------

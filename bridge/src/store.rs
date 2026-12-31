@@ -5,7 +5,8 @@
 //! The bridge holds the harness's one SQLite connection (rusqlite with
 //! the bundled amalgamation — the deliberate C approval in that
 //! decision) and exports the store's own operations: open, close,
-//! transaction control, and per-table clear / put-row / count / get-row.
+//! transaction control, and per-table clear / put-row / delete-row /
+//! count / get-row.
 //! No SQL text crosses the FFI boundary: each table's INSERT and SELECT
 //! statements are fixed inside this module, built only from the static
 //! column definitions below, and every value travels as a bound
@@ -63,6 +64,8 @@ enum Col {
 struct TableDef {
     name: &'static str,
     cols: &'static [(&'static str, Col)],
+    /// Indices into `cols` of the primary-key columns, in key order.
+    pk: &'static [usize],
 }
 
 const T: Col = Col::Text;
@@ -70,38 +73,38 @@ const I: Col = Col::Int;
 const R: Col = Col::Real;
 
 const TABLES: &[TableDef] = &[
-    TableDef { name: "accounts", cols: &[("id", T), ("username", T), ("password_hash", T), ("concurrency_limit", I), ("in_first_stage", I), ("created_at", T)] },
-    TableDef { name: "invites", cols: &[("id", T), ("code", T), ("created_at", T), ("redeemed_by_account_id", T), ("redeemed_at", T)] },
-    TableDef { name: "device_tokens", cols: &[("id", T), ("account_id", T), ("token_hash", T), ("device_label", T), ("push_token", T), ("created_at", T), ("revoked_at", T)] },
-    TableDef { name: "router_keys", cols: &[("account_id", T), ("label", T), ("secret_ref", T), ("created_at", T), ("revoked_at", T)] },
-    TableDef { name: "agents", cols: &[("id", T), ("account_id", T), ("name", T), ("role_prompt", T), ("is_host_agent", I), ("gateway_token_hash", T), ("catalog_build_error", T), ("created_at", T)] },
-    TableDef { name: "vms", cols: &[("agent_id", T), ("state", T), ("deleting", I), ("failure_reason", T), ("vcpu", I), ("ram_mib", I), ("disk_gib", I), ("image_hash", T), ("tap_name", T), ("socket_path", T), ("chroot_path", T), ("workspace_disk_path", T), ("root_disk_path", T), ("created_at", T), ("updated_at", T)] },
-    TableDef { name: "vm_lifecycle_events", cols: &[("id", T), ("agent_id", T), ("event", T), ("detail", T), ("duration_ms", I), ("fc_memory_bytes", I), ("created_at", T)] },
-    TableDef { name: "snapshots", cols: &[("id", T), ("agent_id", T), ("chain_id", T), ("seq_in_chain", I), ("kind", T), ("file_path", T), ("hash", T), ("created_at", T)] },
-    TableDef { name: "sessions", cols: &[("id", T), ("agent_id", T), ("last_read_at", T), ("needs_you_dismissed_at", T), ("created_at", T)] },
-    TableDef { name: "messages", cols: &[("id", T), ("session_id", T), ("seq", I), ("kind", T), ("from_agent_id", T), ("run_id", T), ("body", T), ("client_key", T), ("client_key_body_hash", T), ("created_at", T)] },
-    TableDef { name: "runs", cols: &[("id", T), ("agent_id", T), ("session_id", T), ("kind", T), ("parent_run_id", T), ("brief", T), ("gateway_task_id", T), ("state", T), ("error_code", T), ("started_at", T), ("ended_at", T), ("total_calls", I), ("total_input_tokens", I), ("total_output_tokens", I), ("total_cache_read_tokens", I), ("wall_seconds", R), ("created_at", T)] },
-    TableDef { name: "run_events", cols: &[("run_id", T), ("seq", I), ("type", T), ("data", T), ("created_at", T)] },
-    TableDef { name: "tool_calls", cols: &[("id", T), ("run_id", T), ("seq", I), ("command", T), ("outcome", T), ("exit_code", I), ("output", T), ("spill_path", T), ("started_at", T), ("ended_at", T)] },
-    TableDef { name: "gateway_contexts", cols: &[("context_id", T), ("agent_a_id", T), ("agent_b_id", T), ("last_seq", I), ("created_at", T)] },
-    TableDef { name: "gateway_log", cols: &[("id", T), ("context_id", T), ("seq", I), ("sender_agent_id", T), ("message_id", T), ("task_id", T), ("supersedes_message_id", T), ("supersedes_task_id", T), ("body", T), ("created_at", T)] },
-    TableDef { name: "gateway_tasks", cols: &[("task_id", T), ("context_id", T), ("sender_agent_id", T), ("receiver_agent_id", T), ("state", T), ("rejection_reason", T), ("run_id", T), ("started_as_of_seq", I), ("completed_under_superseded", I), ("result", T), ("created_at", T), ("updated_at", T)] },
-    TableDef { name: "gateway_outbox", cols: &[("id", T), ("context_id", T), ("sender_agent_id", T), ("message_id", T), ("task_id", T), ("created_at", T)] },
-    TableDef { name: "gateway_dedupe", cols: &[("sender_agent_id", T), ("receiver_agent_id", T), ("context_id", T), ("message_id", T), ("task_id", T), ("body_hash", T), ("created_at", T)] },
-    TableDef { name: "gateway_delivery_positions", cols: &[("context_id", T), ("agent_id", T), ("delivered_seq", I)] },
-    TableDef { name: "gateway_audit_log", cols: &[("id", T), ("context_id", T), ("sender_agent_id", T), ("receiver_agent_id", T), ("account_a_id", T), ("account_b_id", T), ("seq", I), ("message_id", T), ("task_id", T), ("outcome", T), ("rejection_reason", T), ("created_at", T)] },
-    TableDef { name: "connection_requests", cols: &[("id", T), ("from_agent_id", T), ("to_agent_id", T), ("note", T), ("state", T), ("created_at", T), ("expires_at", T), ("decided_at", T)] },
-    TableDef { name: "connections", cols: &[("id", T), ("agent_a_id", T), ("agent_b_id", T), ("created_at", T)] },
-    TableDef { name: "connection_blocks", cols: &[("id", T), ("blocking_agent_id", T), ("blocked_agent_id", T), ("created_at", T)] },
-    TableDef { name: "feature_flags", cols: &[("name", T), ("enabled", I), ("rollout_percent", I), ("updated_at", T), ("updated_by", T)] },
-    TableDef { name: "feature_flag_changes", cols: &[("id", T), ("flag_name", T), ("old_value", T), ("new_value", T), ("changed_by", T), ("changed_at", T)] },
-    TableDef { name: "harness_config", cols: &[("key", T), ("value", T), ("updated_at", T), ("updated_by", T)] },
-    TableDef { name: "model_calls", cols: &[("id", T), ("run_id", T), ("agent_id", T), ("account_id", T), ("is_retry", I), ("model", T), ("input_tokens", I), ("output_tokens", I), ("cache_read_tokens", I), ("cache_miss_tokens", I), ("cache_reported", I), ("latency_ms", I), ("created_at", T)] },
-    TableDef { name: "agent_mcp_servers", cols: &[("agent_id", T), ("server_name", T), ("pinned_version", T), ("tool_list_hash", T), ("enabled_toolsets", T), ("state", T), ("credential_secret_ref", T), ("credential_rotated_at", T), ("updated_at", T)] },
-    TableDef { name: "skill_audit_records", cols: &[("id", T), ("skill_name", T), ("source_repo", T), ("path_in_repo", T), ("pinned_sha", T), ("auditor", T), ("audited_at", T), ("outcome", T), ("license", T), ("notes_and_strips", T), ("verification_notes", T)] },
-    TableDef { name: "imported_skills", cols: &[("id", T), ("agent_id", T), ("skill_name", T), ("audit_record_id", T), ("files_hash", T), ("imported_at", T)] },
-    TableDef { name: "host_agent_grants", cols: &[("id", T), ("agent_id", T), ("host_account", T), ("key_fingerprint", T), ("granted_at", T), ("revoked_at", T)] },
-    TableDef { name: "loop_state", cols: &[("agent_id", T), ("dirty", I), ("last_after_run_pass_at", T), ("last_memory_pass_at", T), ("last_dreaming_pass_at", T)] },
+    TableDef { name: "accounts", cols: &[("id", T), ("username", T), ("password_hash", T), ("concurrency_limit", I), ("in_first_stage", I), ("created_at", T)], pk: &[0] },
+    TableDef { name: "invites", cols: &[("id", T), ("code", T), ("created_at", T), ("redeemed_by_account_id", T), ("redeemed_at", T)], pk: &[0] },
+    TableDef { name: "device_tokens", cols: &[("id", T), ("account_id", T), ("token_hash", T), ("device_label", T), ("push_token", T), ("created_at", T), ("revoked_at", T)], pk: &[0] },
+    TableDef { name: "router_keys", cols: &[("account_id", T), ("label", T), ("secret_ref", T), ("created_at", T), ("revoked_at", T)], pk: &[0] },
+    TableDef { name: "agents", cols: &[("id", T), ("account_id", T), ("name", T), ("role_prompt", T), ("is_host_agent", I), ("gateway_token_hash", T), ("catalog_build_error", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "vms", cols: &[("agent_id", T), ("state", T), ("deleting", I), ("failure_reason", T), ("vcpu", I), ("ram_mib", I), ("disk_gib", I), ("image_hash", T), ("tap_name", T), ("socket_path", T), ("chroot_path", T), ("workspace_disk_path", T), ("root_disk_path", T), ("created_at", T), ("updated_at", T)], pk: &[0] },
+    TableDef { name: "vm_lifecycle_events", cols: &[("id", T), ("agent_id", T), ("event", T), ("detail", T), ("duration_ms", I), ("fc_memory_bytes", I), ("created_at", T)], pk: &[0] },
+    TableDef { name: "snapshots", cols: &[("id", T), ("agent_id", T), ("chain_id", T), ("seq_in_chain", I), ("kind", T), ("file_path", T), ("hash", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "sessions", cols: &[("id", T), ("agent_id", T), ("last_read_at", T), ("needs_you_dismissed_at", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "messages", cols: &[("id", T), ("session_id", T), ("seq", I), ("kind", T), ("from_agent_id", T), ("run_id", T), ("body", T), ("client_key", T), ("client_key_body_hash", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "runs", cols: &[("id", T), ("agent_id", T), ("session_id", T), ("kind", T), ("parent_run_id", T), ("brief", T), ("gateway_task_id", T), ("state", T), ("error_code", T), ("started_at", T), ("ended_at", T), ("total_calls", I), ("total_input_tokens", I), ("total_output_tokens", I), ("total_cache_read_tokens", I), ("wall_seconds", R), ("created_at", T)], pk: &[0] },
+    TableDef { name: "run_events", cols: &[("run_id", T), ("seq", I), ("type", T), ("data", T), ("created_at", T)], pk: &[0, 1] },
+    TableDef { name: "tool_calls", cols: &[("id", T), ("run_id", T), ("seq", I), ("command", T), ("outcome", T), ("exit_code", I), ("output", T), ("spill_path", T), ("started_at", T), ("ended_at", T)], pk: &[0] },
+    TableDef { name: "gateway_contexts", cols: &[("context_id", T), ("agent_a_id", T), ("agent_b_id", T), ("last_seq", I), ("created_at", T)], pk: &[0] },
+    TableDef { name: "gateway_log", cols: &[("id", T), ("context_id", T), ("seq", I), ("sender_agent_id", T), ("message_id", T), ("task_id", T), ("supersedes_message_id", T), ("supersedes_task_id", T), ("body", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "gateway_tasks", cols: &[("task_id", T), ("context_id", T), ("sender_agent_id", T), ("receiver_agent_id", T), ("state", T), ("rejection_reason", T), ("run_id", T), ("started_as_of_seq", I), ("completed_under_superseded", I), ("result", T), ("created_at", T), ("updated_at", T)], pk: &[0] },
+    TableDef { name: "gateway_outbox", cols: &[("id", T), ("context_id", T), ("sender_agent_id", T), ("message_id", T), ("task_id", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "gateway_dedupe", cols: &[("sender_agent_id", T), ("receiver_agent_id", T), ("context_id", T), ("message_id", T), ("task_id", T), ("body_hash", T), ("created_at", T)], pk: &[0, 1, 2, 3] },
+    TableDef { name: "gateway_delivery_positions", cols: &[("context_id", T), ("agent_id", T), ("delivered_seq", I)], pk: &[0, 1] },
+    TableDef { name: "gateway_audit_log", cols: &[("id", T), ("context_id", T), ("sender_agent_id", T), ("receiver_agent_id", T), ("account_a_id", T), ("account_b_id", T), ("seq", I), ("message_id", T), ("task_id", T), ("outcome", T), ("rejection_reason", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "connection_requests", cols: &[("id", T), ("from_agent_id", T), ("to_agent_id", T), ("note", T), ("state", T), ("created_at", T), ("expires_at", T), ("decided_at", T)], pk: &[0] },
+    TableDef { name: "connections", cols: &[("id", T), ("agent_a_id", T), ("agent_b_id", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "connection_blocks", cols: &[("id", T), ("blocking_agent_id", T), ("blocked_agent_id", T), ("created_at", T)], pk: &[0] },
+    TableDef { name: "feature_flags", cols: &[("name", T), ("enabled", I), ("rollout_percent", I), ("updated_at", T), ("updated_by", T)], pk: &[0] },
+    TableDef { name: "feature_flag_changes", cols: &[("id", T), ("flag_name", T), ("old_value", T), ("new_value", T), ("changed_by", T), ("changed_at", T)], pk: &[0] },
+    TableDef { name: "harness_config", cols: &[("key", T), ("value", T), ("updated_at", T), ("updated_by", T)], pk: &[0] },
+    TableDef { name: "model_calls", cols: &[("id", T), ("run_id", T), ("agent_id", T), ("account_id", T), ("is_retry", I), ("model", T), ("input_tokens", I), ("output_tokens", I), ("cache_read_tokens", I), ("cache_miss_tokens", I), ("cache_reported", I), ("latency_ms", I), ("created_at", T)], pk: &[0] },
+    TableDef { name: "agent_mcp_servers", cols: &[("agent_id", T), ("server_name", T), ("pinned_version", T), ("tool_list_hash", T), ("enabled_toolsets", T), ("state", T), ("credential_secret_ref", T), ("credential_rotated_at", T), ("updated_at", T)], pk: &[0, 1] },
+    TableDef { name: "skill_audit_records", cols: &[("id", T), ("skill_name", T), ("source_repo", T), ("path_in_repo", T), ("pinned_sha", T), ("auditor", T), ("audited_at", T), ("outcome", T), ("license", T), ("notes_and_strips", T), ("verification_notes", T)], pk: &[0] },
+    TableDef { name: "imported_skills", cols: &[("id", T), ("agent_id", T), ("skill_name", T), ("audit_record_id", T), ("files_hash", T), ("imported_at", T)], pk: &[0] },
+    TableDef { name: "host_agent_grants", cols: &[("id", T), ("agent_id", T), ("host_account", T), ("key_fingerprint", T), ("granted_at", T), ("revoked_at", T)], pk: &[0] },
+    TableDef { name: "loop_state", cols: &[("agent_id", T), ("dirty", I), ("last_after_run_pass_at", T), ("last_memory_pass_at", T), ("last_dreaming_pass_at", T)], pk: &[0] },
 ];
 
 fn table_def(id: u64) -> Option<&'static TableDef> {
@@ -128,42 +131,75 @@ fn select_sql(def: &TableDef) -> String {
     )
 }
 
+fn delete_sql(def: &TableDef) -> String {
+    let conds: Vec<String> = def
+        .pk
+        .iter()
+        .map(|&i| format!("{} = ?", def.cols[i].0))
+        .collect();
+    format!("DELETE FROM {} WHERE {}", def.name, conds.join(" AND "))
+}
+
 // ---------------------------------------------------------------------------
 // Row encoding: one tag byte per field (0 null, 1 text, 2 int, 3 real),
 // then the payload (text: u32 LE length + bytes; int: i64 LE; real:
 // f64 bits as u64 LE). The Blood side encodes and decodes the same way.
 
+fn decode_field(bytes: &[u8], pos: &mut usize, ty: &Col) -> Result<Value, i32> {
+    let tag = *bytes.get(*pos).ok_or(TB_ERR_INVALID)?;
+    *pos += 1;
+    match (tag, ty) {
+        (0, _) => Ok(Value::Null),
+        (1, Col::Text) => {
+            let len_bytes = bytes.get(*pos..*pos + 4).ok_or(TB_ERR_INVALID)?;
+            let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+            *pos += 4;
+            let raw = bytes.get(*pos..*pos + len).ok_or(TB_ERR_INVALID)?;
+            *pos += len;
+            let text = String::from_utf8(raw.to_vec()).map_err(|_| TB_ERR_INVALID)?;
+            Ok(Value::Text(text))
+        }
+        (2, Col::Int) => {
+            let raw = bytes.get(*pos..*pos + 8).ok_or(TB_ERR_INVALID)?;
+            *pos += 8;
+            Ok(Value::Integer(i64::from_le_bytes(raw.try_into().unwrap())))
+        }
+        (3, Col::Real) => {
+            let raw = bytes.get(*pos..*pos + 8).ok_or(TB_ERR_INVALID)?;
+            *pos += 8;
+            Ok(Value::Real(f64::from_bits(u64::from_le_bytes(
+                raw.try_into().unwrap(),
+            ))))
+        }
+        _ => Err(TB_ERR_INVALID),
+    }
+}
+
 fn decode_row(def: &TableDef, bytes: &[u8]) -> Result<Vec<Value>, i32> {
     let mut pos = 0usize;
     let mut vals = Vec::with_capacity(def.cols.len());
     for (_, ty) in def.cols {
-        let tag = *bytes.get(pos).ok_or(TB_ERR_INVALID)?;
-        pos += 1;
-        match (tag, ty) {
-            (0, _) => vals.push(Value::Null),
-            (1, Col::Text) => {
-                let len_bytes = bytes.get(pos..pos + 4).ok_or(TB_ERR_INVALID)?;
-                let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-                pos += 4;
-                let raw = bytes.get(pos..pos + len).ok_or(TB_ERR_INVALID)?;
-                pos += len;
-                let text = String::from_utf8(raw.to_vec()).map_err(|_| TB_ERR_INVALID)?;
-                vals.push(Value::Text(text));
-            }
-            (2, Col::Int) => {
-                let raw = bytes.get(pos..pos + 8).ok_or(TB_ERR_INVALID)?;
-                pos += 8;
-                vals.push(Value::Integer(i64::from_le_bytes(raw.try_into().unwrap())));
-            }
-            (3, Col::Real) => {
-                let raw = bytes.get(pos..pos + 8).ok_or(TB_ERR_INVALID)?;
-                pos += 8;
-                vals.push(Value::Real(f64::from_bits(u64::from_le_bytes(
-                    raw.try_into().unwrap(),
-                ))));
-            }
-            _ => return Err(TB_ERR_INVALID),
+        vals.push(decode_field(bytes, &mut pos, ty)?);
+    }
+    if pos != bytes.len() {
+        return Err(TB_ERR_INVALID);
+    }
+    Ok(vals)
+}
+
+/// Decode a delete key: the row encoding restricted to the table's
+/// primary-key columns, in key order, nothing else in the blob.
+fn decode_key(def: &TableDef, bytes: &[u8]) -> Result<Vec<Value>, i32> {
+    let mut pos = 0usize;
+    let mut vals = Vec::with_capacity(def.pk.len());
+    for &i in def.pk {
+        // A primary-key column is never null; a null tag in a key is
+        // a malformed key, not a key that matches nothing (WHERE col
+        // = NULL would silently delete zero rows and report success).
+        if bytes.get(pos) == Some(&0) {
+            return Err(TB_ERR_INVALID);
         }
+        vals.push(decode_field(bytes, &mut pos, &def.cols[i].1)?);
     }
     if pos != bytes.len() {
         return Err(TB_ERR_INVALID);
@@ -558,6 +594,41 @@ pub extern "C" fn tb_store_put(
     })
 }
 
+/// Delete one row of one table by its primary key. The key blob is
+/// the row encoding restricted to the key columns, in key order.
+/// Deleting a key that does not exist is a successful no-op: the
+/// caller asked for the row to be gone, and it is.
+///
+/// C ABI: `tb_store_delete(handle, table, key, key_len) -> status`
+#[no_mangle]
+pub extern "C" fn tb_store_delete(
+    handle: u64,
+    table: u64,
+    key_ptr: *const u8,
+    key_len: usize,
+) -> i32 {
+    guard(|| {
+        let Some(def) = table_def(table) else {
+            return TB_ERR_INVALID;
+        };
+        let Some(bytes) = input(key_ptr, key_len) else {
+            return TB_ERR_INVALID;
+        };
+        let vals = match decode_key(def, bytes) {
+            Ok(v) => v,
+            Err(s) => return s,
+        };
+        match with_conn(handle, |conn| {
+            conn.execute(&delete_sql(def), rusqlite::params_from_iter(vals.iter()))
+                .map_err(sql_err)?;
+            Ok(())
+        }) {
+            Ok(()) => TB_OK,
+            Err(s) => s,
+        }
+    })
+}
+
 /// Count one table's rows. Out slot: `[count]`.
 ///
 /// C ABI: `tb_store_count(handle, table, out, out_len) -> status`
@@ -797,15 +868,19 @@ mod tests {
             let mut stmt = conn
                 .prepare(&format!("PRAGMA table_info({})", def.name))
                 .unwrap();
-            let cols: Vec<(String, String)> = stmt
+            let cols: Vec<(String, String, i64)> = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(5)?,
+                    ))
                 })
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert_eq!(cols.len(), def.cols.len(), "table {}", def.name);
-            for ((name, ty), (want_name, want_ty)) in cols.iter().zip(def.cols.iter()) {
+            for ((name, ty, _), (want_name, want_ty)) in cols.iter().zip(def.cols.iter()) {
                 assert_eq!(name, want_name, "table {}", def.name);
                 let want = match want_ty {
                     Col::Text => "TEXT",
@@ -814,6 +889,17 @@ mod tests {
                 };
                 assert_eq!(ty, want, "table {}.{}", def.name, want_name);
             }
+            // The pk column of table_info is the 1-based position of
+            // the column within the primary key, 0 when not in it.
+            let mut keyed: Vec<(i64, usize)> = cols
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, pk))| *pk > 0)
+                .map(|(idx, (_, _, pk))| (*pk, idx))
+                .collect();
+            keyed.sort();
+            let want_pk: Vec<usize> = keyed.iter().map(|(_, idx)| *idx).collect();
+            assert_eq!(want_pk, def.pk, "table {} primary key", def.name);
         }
     }
 
@@ -1097,6 +1183,102 @@ mod tests {
         assert_eq!(out[1], 0, "a backup is already migrated");
         assert_eq!(get(out[0], tid("accounts"), 0), account_row("a1", "riley", "h"));
         assert_eq!(tb_store_close(out[0]), TB_OK);
+    }
+
+    fn dedupe_row(sender: &str, receiver: &str, context: &str, message: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        t(&mut b, sender);
+        t(&mut b, receiver);
+        t(&mut b, context);
+        t(&mut b, message);
+        n(&mut b);
+        t(&mut b, "hash");
+        t(&mut b, "2026-12-30T00:00:00Z");
+        b
+    }
+
+    fn dedupe_key(sender: &str, receiver: &str, context: &str, message: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        t(&mut b, sender);
+        t(&mut b, receiver);
+        t(&mut b, context);
+        t(&mut b, message);
+        b
+    }
+
+    fn delete(handle: u64, table: u64, key: &[u8]) -> i32 {
+        tb_store_delete(handle, table, key.as_ptr(), key.len())
+    }
+
+    #[test]
+    fn delete_removes_one_row_by_key() {
+        let dir = test_dir("delete-one");
+        let path = dir.join("harness.db");
+        let (status, out) = open(&path);
+        assert_eq!(status, TB_OK);
+        let h = out[0];
+        let accounts = tid("accounts");
+        put(h, accounts, &account_row("a1", "riley", "h"));
+        put(h, accounts, &account_row("a2", "max", "h"));
+        let mut key = Vec::new();
+        t(&mut key, "a1");
+        assert_eq!(delete(h, accounts, &key), TB_OK);
+        assert_eq!(count(h, accounts), 1);
+        assert_eq!(get(h, accounts, 0), account_row("a2", "max", "h"));
+        // A composite key: gateway_dedupe is keyed by sender,
+        // receiver, context, message. Deleting one entry must leave
+        // an entry that shares three of the four key fields alone.
+        put(h, tid("agents"), &agent_row("ag1", "a2", "rex"));
+        put(h, tid("agents"), &agent_row("ag2", "a2", "max"));
+        put(h, tid("gateway_contexts"), &{
+            let mut b = Vec::new();
+            t(&mut b, "ctx1");
+            t(&mut b, "ag1");
+            t(&mut b, "ag2");
+            i(&mut b, 0);
+            t(&mut b, "2026-12-30T00:00:00Z");
+            b
+        });
+        let dedupe = tid("gateway_dedupe");
+        put(h, dedupe, &dedupe_row("ag1", "ag2", "ctx1", "m1"));
+        put(h, dedupe, &dedupe_row("ag1", "ag2", "ctx1", "m2"));
+        assert_eq!(delete(h, dedupe, &dedupe_key("ag1", "ag2", "ctx1", "m1")), TB_OK);
+        assert_eq!(count(h, dedupe), 1);
+        assert_eq!(get(h, dedupe, 0), dedupe_row("ag1", "ag2", "ctx1", "m2"));
+        assert_eq!(tb_store_close(h), TB_OK);
+    }
+
+    #[test]
+    fn delete_missing_key_is_a_noop_and_bad_keys_are_invalid() {
+        let dir = test_dir("delete-missing");
+        let path = dir.join("harness.db");
+        let (status, out) = open(&path);
+        assert_eq!(status, TB_OK);
+        let h = out[0];
+        let accounts = tid("accounts");
+        put(h, accounts, &account_row("a1", "riley", "h"));
+        // Nonexistent key: success, nothing changes.
+        let mut key = Vec::new();
+        t(&mut key, "nobody");
+        assert_eq!(delete(h, accounts, &key), TB_OK);
+        assert_eq!(count(h, accounts), 1);
+        // Wrong tag for the key column's type (integer for a text id).
+        let mut bad = Vec::new();
+        i(&mut bad, 7);
+        assert_eq!(delete(h, accounts, &bad), TB_ERR_INVALID);
+        // Trailing bytes after a well-formed key.
+        let mut long = Vec::new();
+        t(&mut long, "a1");
+        long.push(0);
+        assert_eq!(delete(h, accounts, &long), TB_ERR_INVALID);
+        // A null tag in a key field: primary keys are never null, so
+        // this is a malformed key, not a silent no-match.
+        let null_key = vec![0u8];
+        assert_eq!(delete(h, accounts, &null_key), TB_ERR_INVALID);
+        // Unknown table.
+        assert_eq!(delete(h, 10_000, &key), TB_ERR_INVALID);
+        assert_eq!(count(h, accounts), 1);
+        assert_eq!(tb_store_close(h), TB_OK);
     }
 
     #[test]

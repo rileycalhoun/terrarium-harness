@@ -106,7 +106,7 @@ no SQL text crosses the FFI.)
 | `tb_store_begin` / `tb_store_commit` / `tb_store_rollback` | the persist transaction; rollback with none open is a no-op success | |
 | `tb_store_put_counter` | store the harness's id counter (bridge meta table) | |
 | `tb_store_clear` | delete every row of one table (the snapshot wipe) | |
-| `tb_store_put` | insert one encoded row into one table | |
+| `tb_store_put` | insert one encoded row into one table, updating the row in place when its primary key already exists (an upsert; never a delete-and-reinsert, so ON DELETE CASCADE children are untouched) | |
 | `tb_store_delete` | delete one row by primary key; the key blob is the row encoding restricted to the key columns, in key order; a key that does not exist is a successful no-op | |
 | `tb_store_count` | count one table's rows | |
 | `tb_store_get` | read one row by position (rowid order), encoded; two-phase buffer like `tb_password_hash` | -1 with the needed size reported |
@@ -242,12 +242,14 @@ Notes on the tree, stated plainly:
 
 ## Tests
 
-`cargo test --release`: 23 tests, all passing (9 crypto, 14 store).
+`cargo test --release`: 25 tests, all passing (9 crypto, 16 store).
 
 Store tests: the static column definitions match the migration column
 for column, primary keys included; fresh open migrates (user_version 1, WAL confirmed from a
 second connection) and reopen does not re-migrate; put/get roundtrips
-are byte-exact, including REAL and NULL fields; delete removes exactly
+are byte-exact, including REAL and NULL fields; a put of an existing
+key updates the row in place, and re-putting a parent row leaves its
+ON DELETE CASCADE children standing; delete removes exactly
 one row by a single-column key and by gateway_dedupe's four-column
 composite key, a delete of a nonexistent key is a successful no-op, and
 malformed key blobs (wrong tag, trailing bytes) are rejected; a hostile username

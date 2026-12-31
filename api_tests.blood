@@ -148,6 +148,57 @@ test "a send runs to completion and lands in history" {
     }
 }
 
+test "opening the chat clears unread; a later reply sets it again" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("hello")]))
+        let _ = send_ok(mut core, token.clone(), agent.clone(), "hi", "k1")?
+        pump_n(mut core, 5)?
+        let row = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row.body.contains("\"unread\":true")
+        // Opening the chat writes the session's read marker.
+        let history = call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?
+        assert history.status == 200
+        let .Some(si) = session_by_agent_idx(core.db, agent.clone()) else { assert false }
+        assert core.db.sessions[si].last_read_at is .Some(_)
+        let row2 = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row2.body.contains("\"unread\":false")
+        // A reply finished after the read sets the signal again. The
+        // shared test clock is fixed, so drive this round by hand at a
+        // later time.
+        let t1 = "2026-12-30T11:00:00Z"
+        core.model.push(CallPlan.ok([.Delta("again")]))
+        let headers: Vec<Header> = [Header { name: "authorization", value: "Bearer $token" }]
+        let sent = handle(mut core, Request { method: "POST", path: "/agents/$agent/messages", query: "", headers: headers, body: "{\"text\":\"more\",\"client_key\":\"k2\"}" }, t1)?
+        assert sent.status == 200
+        for _ in 0..5 { pump(mut core, t1)? }
+        let row3 = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row3.body.contains("\"unread\":true")
+    }
+}
+
+test "needs_you shows after a failure and clears when the user answers" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.fail())
+        core.model.push(CallPlan.fail())
+        let _ = send_ok(mut core, token.clone(), agent.clone(), "go", "k1")?
+        pump_n(mut core, 3)?
+        let row = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row.body.contains("\"needs_you\":true")
+        // Answering in the session clears it (section 34).
+        core.model.push(CallPlan.ok([.Delta("on it")]))
+        let _ = send_ok(mut core, token.clone(), agent.clone(), "do it this way", "k2")?
+        let row2 = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row2.body.contains("\"needs_you\":false")
+        pump_n(mut core, 5)?
+    }
+}
+
 test "idempotent sends and the conflict rule" {
     provide { harness.crypto.Bridge } {
         let core = fresh()?

@@ -125,7 +125,7 @@ priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: s
     let last_beat = std.time.Timer.elapsed_ms(timer)
     loop {
         let _ = try pump(mut core, now_iso())
-        if (try persist_db(core.db)) is .Err(_) { std.sys.Stdio.eprintln("warning: failed to persist the store") }
+        let _ = commit_persist(mut core)
         // Flush whatever the engine stored since the last flush.
         let .Some(ri) = run_idx(core.db, run_id) else { break }
         let run = core.db.runs[ri].clone()
@@ -143,6 +143,18 @@ priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: s
         }
         std.time.sleep(std.time.millis(200))
     }
+}
+
+/// One commit point: persist the whole store and track consecutive
+/// failures on the core. Returns true when the state is durable.
+priv fn commit_persist(mut core: Core) -> bool needs { std.sys.Stdio, harness.StoreBridge } {
+    if (try persist_db(core.db)) is .Err(_) {
+        core.persist_failures = core.persist_failures + 1
+        std.sys.Stdio.eprintln("warning: failed to persist the store")
+        return false
+    }
+    core.persist_failures = 0
+    true
 }
 
 /// Answer one connection, then close it.
@@ -163,14 +175,22 @@ priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net,
             return
         }
     }
-    let _ = try write_response(client, resp)
-    let _ = try pump(mut core, now_iso())
+    // Durability before acknowledgement (Security Auditor high
+    // finding, PR #4 review): pump and persist BEFORE the response
+    // is written, so a crash can only lose work the client was never
+    // told succeeded. A persist failure answers this request with an
+    // error instead of the success response: a password change that
+    // revokes device tokens, a token revocation, or a deletion must
+    // never resurrect because its success was acknowledged from
+    // un-durable state.
     // shortcut: this persist (and the one in stream_events' loop) is
     // the store's commit point: the whole state written back in one
     // bridge transaction after the request's work, not write-through
     // per mutation. See store.blood's persistence section for the
     // upgrade path.
-    if (try persist_db(core.db)) is .Err(_) { std.sys.Stdio.eprintln("warning: failed to persist the store") }
+    let _ = try pump(mut core, now_iso())
+    let final_resp = if !commit_persist(mut core) { err_response(500, "internal", "internal error") } else { resp }
+    let _ = try write_response(client, final_resp)
 }
 
 /// Serve forever on `port`, one connection at a time.
@@ -180,5 +200,14 @@ pub fn serve(mut core: Core, port: u16) needs { std.sys.Net, std.sys.Clock, std.
     for _ in 0..std.u64.MAX {
         let client = std.sys.Net.accept(listener)?
         handle_conn(mut core, move client)
+        // Fail loudly (Security Auditor medium finding, PR #4
+        // review): three consecutive failed persists mean the store
+        // cannot be made durable (full disk, I/O error), so the
+        // harness stops serving rather than answer on state that is
+        // entirely un-durable. main returns and the process exits.
+        if core.persist_failures >= 3 {
+            std.sys.Stdio.eprintln("error: the store could not be persisted three times in a row; stopping")
+            return
+        }
     }
 }

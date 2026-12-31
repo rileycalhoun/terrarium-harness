@@ -33,10 +33,16 @@ pub struct Core {
     pub rt: Map<str, RunRt>
     pub booting: Map<str, BootRt>
     pub coalesce_soon: Vec<str>
+    /// Consecutive failed store persists at the server's commit
+    /// points. The server stops serving at three (Security Auditor
+    /// medium finding, PR #4 review): a harness that keeps answering
+    /// on state it cannot make durable looks healthy while losing
+    /// everything, which the SQLite case's fail-closed rule rejects.
+    pub persist_failures: u64
 }
 
 pub fn Core.new(now: str) -> Core {
-    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), booting: Map.new(), coalesce_soon: [] }
+    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0 }
 }
 
 /// JSON-escape a string for hand-built response and event bodies.

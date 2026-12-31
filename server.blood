@@ -146,10 +146,11 @@ priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: s
     }
 }
 
-/// One commit point: persist the whole store and track consecutive
-/// failures on the core. Returns true when the state is durable.
+/// One commit point: persist the store's changes and track
+/// consecutive failures on the core. Returns true when the state
+/// is durable.
 priv fn commit_persist(mut core: Core) -> bool needs { std.sys.Stdio, harness.StoreBridge } {
-    if (try persist_db(core.db)) is .Err(_) {
+    if (try persist_db(mut core.db)) is .Err(_) {
         core.persist_failures = core.persist_failures + 1
         std.sys.Stdio.eprintln("warning: failed to persist the store")
         return false
@@ -185,10 +186,10 @@ priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net,
     // never resurrect because its success was acknowledged from
     // un-durable state.
     // shortcut: this persist (and the one in stream_events' loop) is
-    // the store's commit point: the whole state written back in one
-    // bridge transaction after the request's work, not write-through
-    // per mutation. See store.blood's persistence section for the
-    // upgrade path.
+    // the store's commit point: the changes since the last commit
+    // written in one bridge transaction after the request's work,
+    // not write-through per mutation. See store.blood's persistence
+    // section for the upgrade path.
     let _ = try pump(mut core, now_iso())
     let final_resp = if !commit_persist(mut core) { err_response(500, "internal", "internal error") } else { resp }
     // The nightly backup rides the same pump cadence; it is a no-op

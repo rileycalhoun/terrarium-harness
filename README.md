@@ -51,18 +51,21 @@ named by `TERRARIUM_DB_PATH` (default `data/harness.db`), created with
 directory 0700 and file 0600 permissions and checked on every open;
 WAL journal mode, synchronous FULL, a 5,000 ms busy timeout, foreign
 keys on, and an integrity check at open are all set and verified in
-the bridge. A failed open is a hard startup failure: there is no
-fallback to the in-memory store (which remains only as the tests'
-store, behind a zero handle). Backups go through `backup_db`, which
-uses SQLite's own backup mechanism, never a raw copy of a live WAL
-pair, and they now run: the harness takes one copy per calendar day
-into a `backups/` directory beside the database file, verifies each
-copy by opening it through the bridge before calling it a backup,
-appends one line per run to `backups/run-record.log`, and removes
-copies past the 7-day rotation (sections 14 and 39). A failed backup
-is recorded as failed and never blocks serving. The migration in
-`migrations/` runs at first open. TLS is still
-a later phase: the server speaks plain HTTP locally for now, and the
+the bridge. The schema's closed state, kind, and outcome columns carry
+CHECK constraints with schema.md's exact value sets, so an out-of-set
+value is rejected by the database itself. Invite codes are stored only
+as hashes, like device tokens. A failed open is a hard startup
+failure: there is no fallback to the in-memory store (which remains
+only as the tests' store, behind a zero handle). Backups go through
+`backup_db`, which uses SQLite's own backup mechanism, never a raw
+copy of a live WAL pair, and they now run: the harness takes one copy
+per calendar day into a `backups/` directory beside the database file,
+verifies each copy by opening it through the bridge before calling it
+a backup, appends one line per run to `backups/run-record.log`, and
+removes copies past the 7-day rotation (sections 14 and 39). A failed
+backup is recorded as failed and never blocks serving. The migration
+in `migrations/` runs at first open. TLS is still a later phase: the
+server speaks plain HTTP locally for now, and the
 core stays transport-agnostic until then.
 
 ## Build and test
@@ -79,7 +82,12 @@ The bridge builds first: the Blood package links
 `bridge/target/release/libterrarium_bridge.a`.
 
 Run it locally with `PORT=8080 TERRARIUM_INVITE=<code> ./harness` after a
-build. Nothing here deploys anywhere yet.
+build. Nothing here deploys anywhere yet. The invite code is stored only
+as its hash, and the hash gives a leaked database no resistance beyond
+the code's own entropy: a human-chosen code is fine for a throwaway local
+instance, but any instance that leaves the operator's own machine must
+seed a generated code, token-strength (32 random bytes or the equivalent
+in a generated string), never a human-chosen one.
 
 ## Working in this repo
 

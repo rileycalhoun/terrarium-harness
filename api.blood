@@ -126,7 +126,10 @@ priv fn authenticate(core: Core, req: Request) -> Option<u64> needs { harness.cr
 }
 
 /// Issue a device token for an account; returns the plain token (only its
-/// hash is stored).
+/// hash is stored). The push token is the exception by necessity: it is
+/// stored as given because a future push sender needs the value, and it
+/// is secret material — never logged, never returned (see the
+/// DeviceToken row in store.blood, GL-04).
 priv fn issue_token(mut core: Core, account_id: str, label: Option<str>, push: Option<str>, now: str) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
     let token = harness.crypto.new_token()?
     let id = new_id(mut core.db)?
@@ -135,11 +138,14 @@ priv fn issue_token(mut core: Core, account_id: str, label: Option<str>, push: O
 }
 
 /// Seed an invite code (operator action; the server seeds one from its
-/// environment at startup, tests seed their own).
+/// environment at startup, tests seed their own). Only the code's hash
+/// is stored (GL-04); the plain code exists in the operator's hands
+/// and in the sign-up request, nowhere else.
 pub fn seed_invite(mut core: Core, code: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
-    if invite_idx(core.db, code) is .Some(_) { return }
+    let code_hash = harness.crypto.hash_hex(std.bytes.of_str(code))
+    if invite_idx(core.db, code_hash.clone()) is .Some(_) { return }
     let id = new_id(mut core.db)?
-    core.db.invites.push(Invite { id: id, code: code.clone(), created_at: now.clone(), redeemed_by_account_id: .None, redeemed_at: .None })
+    core.db.invites.push(Invite { id: id, code: code_hash, created_at: now.clone(), redeemed_by_account_id: .None, redeemed_at: .None })
 }
 
 /// Change an account's password: rehash, and revoke every device token
@@ -322,7 +328,7 @@ priv fn signup(mut core: Core, req: Request, now: str) -> Response needs { harne
     if body.invite_code.is_empty() { return err_response(400, "invalid", "invite_code is required") }
     if body.email.is_empty() { return err_response(400, "invalid", "email is required") }
     if body.password.is_empty() { return err_response(400, "invalid", "password is required") }
-    let .Some(ii) = invite_idx(core.db, body.invite_code.clone()) else { return err_response(403, "forbidden", "invalid invite code") }
+    let .Some(ii) = invite_idx(core.db, harness.crypto.hash_hex(std.bytes.of_str(body.invite_code.clone()))) else { return err_response(403, "forbidden", "invalid invite code") }
     if core.db.invites[ii].redeemed_by_account_id is .Some(_) { return err_response(403, "forbidden", "invite code already used") }
     if account_by_username_idx(core.db, body.email.clone()) is .Some(_) { return err_response(409, "conflict", "email is already registered") }
     let account_id = new_id(mut core.db)?

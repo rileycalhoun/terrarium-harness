@@ -13,6 +13,19 @@
 -- Conventions: IDs are opaque TEXT minted by the harness; times are UTC
 -- ISO 8601 TEXT; delete really deletes, so foreign keys cascade from the
 -- owner down and there are no soft-delete flags.
+--
+-- AMENDED IN PLACE (2026-12-30, GL-04): CHECK constraints were added to
+-- every TEXT column whose value set schema.md closes (state fields, and
+-- the closed kind/type/outcome enumerations). This file was amended
+-- rather than superseded by a table-rebuild migration because every
+-- database that exists today is a disposable development fixture and no
+-- database yet exists that must survive an upgrade; user_version stays
+-- 1, existing fixture databases are recreated, and the first true
+-- migration starts when a database must be preserved. This is the last
+-- free in-place amendment: a version-1 database created before an
+-- amendment passes the bridge's version check without the amendment's
+-- constraints, so once any database matters, changes ship as numbered
+-- migrations only (Security Auditor note on PR #10).
 
 PRAGMA foreign_keys = ON;
 
@@ -65,7 +78,7 @@ CREATE TABLE agents (
 
 CREATE TABLE vms (
     agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('absent', 'stopped', 'running', 'suspended', 'failed')),
     deleting INTEGER NOT NULL DEFAULT 0,
     failure_reason TEXT,
     vcpu INTEGER NOT NULL,
@@ -84,7 +97,7 @@ CREATE TABLE vms (
 CREATE TABLE vm_lifecycle_events (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-    event TEXT NOT NULL,
+    event TEXT NOT NULL CHECK (event IN ('created', 'started', 'stopped', 'suspended', 'resumed', 'failed', 'deleted', 'rebase', 'forced_stop', 'egress_denial')),
     detail TEXT,
     duration_ms INTEGER,
     fc_memory_bytes INTEGER,
@@ -96,7 +109,7 @@ CREATE TABLE snapshots (
     agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     chain_id TEXT NOT NULL,
     seq_in_chain INTEGER NOT NULL,
-    kind TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('base', 'diff')),
     file_path TEXT NOT NULL,
     hash TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -116,7 +129,7 @@ CREATE TABLE messages (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
-    kind TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'agent', 'agent_task', 'loop_note')),
     from_agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
     run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
     body TEXT NOT NULL,
@@ -131,12 +144,12 @@ CREATE TABLE runs (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'loop_after_run', 'loop_memory', 'loop_dreaming', 'subagent')),
     parent_run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
     brief TEXT,
     gateway_task_id TEXT REFERENCES gateway_tasks(task_id) ON DELETE CASCADE,
-    state TEXT NOT NULL,
-    error_code TEXT,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'stopping', 'completed', 'stopped', 'failed', 'interrupted')),
+    error_code TEXT CHECK (error_code IS NULL OR error_code IN ('unauthorized', 'forbidden', 'update_required', 'not_found', 'invalid', 'conflict', 'rate_limited', 'maintenance', 'unavailable', 'internal')),
     started_at TEXT,
     ended_at TEXT,
     total_calls INTEGER,
@@ -152,7 +165,7 @@ CREATE INDEX runs_session_created ON runs (session_id, created_at);
 CREATE TABLE run_events (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
-    type TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('run_started', 'text_delta', 'activity', 'run_finished', 'run_failed', 'run_stopped')),
     data TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (run_id, seq)
@@ -163,7 +176,7 @@ CREATE TABLE tool_calls (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     command TEXT NOT NULL,
-    outcome TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'failed', 'timeout', 'outcome_unknown')),
     exit_code INTEGER,
     output TEXT,
     spill_path TEXT,
@@ -200,7 +213,7 @@ CREATE TABLE gateway_tasks (
     context_id TEXT NOT NULL REFERENCES gateway_contexts(context_id) ON DELETE CASCADE,
     sender_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     receiver_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('submitted', 'working', 'input-required', 'completed', 'failed', 'canceled', 'rejected')),
     rejection_reason TEXT,
     run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
     started_as_of_seq INTEGER,
@@ -251,7 +264,7 @@ CREATE TABLE gateway_audit_log (
     seq INTEGER,
     message_id TEXT,
     task_id TEXT,
-    outcome TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('accepted', 'rejected')),
     rejection_reason TEXT,
     created_at TEXT NOT NULL
 );
@@ -261,7 +274,7 @@ CREATE TABLE connection_requests (
     from_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     to_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     note TEXT,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'declined', 'withdrawn', 'expired')),
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     decided_at TEXT
@@ -333,7 +346,7 @@ CREATE TABLE agent_mcp_servers (
     pinned_version TEXT NOT NULL,
     tool_list_hash TEXT NOT NULL,
     enabled_toolsets TEXT NOT NULL,
-    state TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('ok', 'failed')),
     credential_secret_ref TEXT,
     credential_rotated_at TEXT,
     updated_at TEXT NOT NULL,
@@ -348,7 +361,7 @@ CREATE TABLE skill_audit_records (
     pinned_sha TEXT NOT NULL,
     auditor TEXT NOT NULL,
     audited_at TEXT NOT NULL,
-    outcome TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('accept', 'accept_with_strips', 'reject')),
     license TEXT NOT NULL,
     notes_and_strips TEXT NOT NULL,
     verification_notes TEXT NOT NULL,

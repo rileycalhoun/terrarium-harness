@@ -818,6 +818,80 @@ mod tests {
     }
 
     #[test]
+    fn check_constraints_reject_out_of_set_states() {
+        // GL-04: every TEXT column whose value set schema.md closes
+        // carries a CHECK in the migration. An out-of-set insert must
+        // fail at the database, not merely be avoided by the callers.
+        // The migration's own PRAGMA turns foreign keys on for this
+        // connection too, so the parent rows go in first.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION).unwrap();
+        let now = "2026-12-30T00:00:00Z";
+        conn.execute(
+            "INSERT INTO accounts (id, username, password_hash, created_at) VALUES ('acct', 'u', 'h', ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, account_id, name, role_prompt, created_at) VALUES ('a', 'acct', 'rex', 'r', ?1), ('b', 'acct', 'max', 'r', ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, agent_id, created_at) VALUES ('s', 'a', ?1)",
+            [now],
+        )
+        .unwrap();
+        // runs.state: in-set accepted, out-of-set rejected.
+        conn.execute(
+            "INSERT INTO runs (id, agent_id, session_id, kind, state, created_at) VALUES ('r1', 'a', 's', 'user', 'queued', ?1)",
+            [now],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO runs (id, agent_id, session_id, kind, state, created_at) VALUES ('r2', 'a', 's', 'user', 'bogus', ?1)",
+                [now],
+            )
+            .is_err());
+        // runs.error_code: NULL and a closed-list code pass, others fail.
+        conn.execute(
+            "INSERT INTO runs (id, agent_id, session_id, kind, state, error_code, created_at) VALUES ('r3', 'a', 's', 'user', 'failed', 'unavailable', ?1)",
+            [now],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO runs (id, agent_id, session_id, kind, state, error_code, created_at) VALUES ('r4', 'a', 's', 'user', 'failed', 'made_up', ?1)",
+                [now],
+            )
+            .is_err());
+        // tool_calls.outcome and connection_requests.state, same shape.
+        conn.execute(
+            "INSERT INTO tool_calls (id, run_id, seq, command, outcome, started_at) VALUES ('t1', 'r1', 1, 'ls', 'ok', ?1)",
+            [now],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO tool_calls (id, run_id, seq, command, outcome, started_at) VALUES ('t2', 'r1', 2, 'ls', 'bogus', ?1)",
+                [now],
+            )
+            .is_err());
+        conn.execute(
+            "INSERT INTO connection_requests (id, from_agent_id, to_agent_id, state, created_at, expires_at) VALUES ('c1', 'a', 'b', 'pending', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO connection_requests (id, from_agent_id, to_agent_id, state, created_at, expires_at) VALUES ('c2', 'a', 'b', 'bogus', ?1, ?1)",
+                [now],
+            )
+            .is_err());
+    }
+
+    #[test]
     fn open_fresh_then_reopen() {
         let dir = test_dir("fresh");
         let path = dir.join("harness.db");

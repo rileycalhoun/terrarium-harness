@@ -21,6 +21,9 @@ pub struct Account {
 
 pub struct Invite {
     pub id: str
+    // The hash of the invite code (hash_hex, as device tokens are
+    // hashed), never the code itself: a database read must not hand
+    // out a working code (GL-04). The column keeps schema.md's name.
     pub code: str
     pub created_at: str
     pub redeemed_by_account_id: Option<str>
@@ -32,6 +35,12 @@ pub struct DeviceToken {
     pub account_id: str
     pub token_hash: str
     pub device_label: Option<str>
+    // Secret material (GL-04): the device's push registration token,
+    // held in plaintext only because a future push sender needs the
+    // value itself. It lives nowhere but this row in the 0600
+    // database file, is never logged and never returned by any
+    // endpoint, and moves to the host secret store when that store
+    // exists (stub inventory entry 16).
     pub push_token: Option<str>
     pub created_at: str
     pub revoked_at: Option<str>
@@ -446,8 +455,10 @@ pub fn account_by_username_idx(db: Db, username: str) -> Option<u64> {
     .None
 }
 
-pub fn invite_idx(db: Db, code: str) -> Option<u64> {
-    for i in 0..db.invites.len() { if db.invites[i].code == code { return .Some(i) } }
+/// Callers pass the hash of the presented code; stored codes are
+/// hashes (see the Invite row).
+pub fn invite_idx(db: Db, code_hash: str) -> Option<u64> {
+    for i in 0..db.invites.len() { if db.invites[i].code == code_hash { return .Some(i) } }
     .None
 }
 

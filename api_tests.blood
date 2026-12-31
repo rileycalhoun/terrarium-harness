@@ -794,6 +794,22 @@ priv fn gtask_of(core: Core, task_id: str) -> GwTask {
     core.db.gw_tasks[0].clone()
 }
 
+test "invite codes are stored hashed and redeem by the plain code" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        assert core.db.invites.len() == 1
+        let stored = core.db.invites[0].code.clone()
+        assert stored != "inv-1"
+        assert stored == harness.crypto.hash_hex(std.bytes.of_str("inv-1"))
+        // A wrong code is refused, and the plain code still redeems
+        // (do_signup asserts the 201).
+        let bad = call(mut core, "POST", "/accounts", "{\"invite_code\":\"inv-9\",\"email\":\"b@example.com\",\"password\":\"pw\"}", "", "")?
+        assert bad.status == 403
+        let _ = do_signup(mut core, "a@example.com", "pw")?
+        assert core.db.invites[0].redeemed_by_account_id is .Some(_)
+    }
+}
+
 test "flags flip at run start, never mid-run" {
     provide { harness.crypto.Bridge } {
         let core = fresh()?

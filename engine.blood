@@ -94,6 +94,13 @@ pub fn truncate_output(output: str) -> (str, bool) {
     ("${output[0..head_end]}\n... [$dropped characters dropped] ...\n${output[tail_start..]}", true)
 }
 
+/// The one place a spill path is formed (GL-04): built only from the
+/// server-minted run ID and the call's integer sequence, so no
+/// caller-supplied path text ever reaches the store.
+pub fn spill_path(run_id: str, seq: u64) -> str {
+    "workspace/spill/${run_id}-${seq}.txt"
+}
+
 /// Append one event to a live run's stored stream (section 11).
 priv fn emit(mut db: Db, run_id: str, type: str, data: str, now: str) {
     let seq = next_event_seq(db, run_id)
@@ -510,7 +517,7 @@ priv fn step_run(mut core: Core, run_id: str, now: str) needs { harness.crypto.B
             let (seen, cut) = truncate_output(output)
             let seq = next_tool_seq(core.db, run_id)
             let id = new_id(mut core.db)?
-            core.db.tool_calls.push(ToolCall { id: id, run_id: run_id.clone(), seq: seq, command: command.clone(), outcome: if exit_code == 0 { "ok" } else { "failed" }, exit_code: .Some(exit_code), output: .Some(seen), spill_path: if cut { .Some("workspace/spill/${run_id}-${seq}.txt") } else { .None }, started_at: now.clone(), ended_at: .Some(now.clone()) })
+            core.db.tool_calls.push(ToolCall { id: id, run_id: run_id.clone(), seq: seq, command: command.clone(), outcome: if exit_code == 0 { "ok" } else { "failed" }, exit_code: .Some(exit_code), output: .Some(seen), spill_path: if cut { .Some(spill_path(run_id, seq)) } else { .None }, started_at: now.clone(), ended_at: .Some(now.clone()) })
             emit(mut core.db, run_id, "activity", "{\"line\":\"${esc(command)}\"}", now)
         }
     }

@@ -108,6 +108,9 @@ test "bash steps record tool calls, truncate, and spill" {
         assert out.len() < 20000
         assert out.contains("characters dropped")
         assert tc.spill_path is .Some(_)
+        // The stored path is exactly the helper's output for this
+        // call's run and sequence (GL-04: one formation point).
+        assert (tc.spill_path ?? "") == spill_path(tc.run_id.clone(), tc.seq)
         // A failed command does not fail the run.
         assert erun_of(core, agent.clone()).state == "completed"
         // A short, successful command is stored whole, with no spill.
@@ -120,6 +123,11 @@ test "bash steps record tool calls, truncate, and spill" {
         assert (tc2.output ?? "") == "a\nb"
         assert tc2.spill_path is .None
     }
+}
+
+test "spill path is formed from the run id and sequence only" {
+    assert spill_path("run-1", 3) == "workspace/spill/run-1-3.txt"
+    assert spill_path("run-1", 4) != spill_path("run-2", 4)
 }
 
 test "stop leaves a stopped status until the next run" {

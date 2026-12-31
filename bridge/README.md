@@ -91,13 +91,24 @@ from static column definitions that mirror `migrations/0001_init.sql`
 (the definitions carry each table's primary-key columns too, and a
 cargo test compares them against the migration itself, column for
 column and key for key), and every value travels as a bound parameter.
-Sixteen exports in total: four crypto, twelve store. There is no
+Eighteen exports in total: four crypto, twelve store, two host
+operations (below). There is no
 extension-loading surface reachable from the bridge: rusqlite is
 built without the `load_extension` feature and no export can load
 one. (The bundled amalgamation is compiled with the capability
 present at the C level, libsqlite3-sys's default; it stays
 unreachable because the feature is off, no export exposes it, and
 no SQL text crosses the FFI.)
+
+## The host operations (the VM driver's transports)
+
+Two std-only exports in `src/host.rs`, added for the VM layer
+(driver.blood). No new crates enter the tree for them.
+
+| Export | Meaning | Statuses beyond the shared set |
+|---|---|---|
+| `tb_run_command` | run a host command (argument blob: u32 count, then per argument a u32 length and its UTF-8 bytes; the first argument is the program, executed directly, never through a shell) and capture its exit code or signal and its stdout/stderr, each reported with its true length under the usual buffer rules and a 1 MiB capture ceiling | -9 IO (including spawn failure), -3 ceiling |
+| `tb_unix_http` | one HTTP request over a Unix domain socket (the Firecracker API shape): method, path, and body in; the HTTP status and the response body out under the usual buffer rules; 5-second IO timeouts; method and path are validated as single tokens so no second request can be smuggled into the head | -9 IO, -10 connection (nothing listening at the socket; polling callers read this as pending, not failure) |
 
 | Export | Meaning | Statuses beyond the shared set |
 |---|---|---|

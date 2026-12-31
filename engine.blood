@@ -1,10 +1,15 @@
 namespace harness
 
-/// A VM boot in flight, decided by the stub at boot start.
+/// A VM boot in flight. Scripted boots count down ticks_left toward
+/// the outcome will_fail carries; real boots carry the Firecracker
+/// API socket path and a poll budget, and the pump asks the driver
+/// (driver_poll_boot) how the boot stands.
 pub struct BootRt {
     pub ticks_left: u64
     pub will_fail: bool
     pub from_state: str
+    pub socket_path: str
+    pub polls_left: u64
 }
 
 /// The live half of a running run: the current model call's remaining
@@ -39,7 +44,7 @@ pub struct FlagSnapshot {
 pub struct Core {
     pub db: Db
     pub model: ModelStub
-    pub vm: VmStub
+    pub vm: VmDriver
     pub rt: Map<str, RunRt>
     pub run_flags: Map<str, FlagSnapshot>
     pub booting: Map<str, BootRt>
@@ -68,7 +73,7 @@ pub struct Core {
 }
 
 pub fn Core.new(now: str) -> Core {
-    Core { db: Db.new(now), model: ModelStub.new(), vm: VmStub.new(), rt: Map.new(), run_flags: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0, backup_dir: "", last_backup_date: "", last_backup_attempt_failed_at: "" }
+    Core { db: Db.new(now), model: ModelStub.new(), vm: VmDriver.scripted(), rt: Map.new(), run_flags: Map.new(), booting: Map.new(), coalesce_soon: [], persist_failures: 0, backup_dir: "", last_backup_date: "", last_backup_attempt_failed_at: "" }
 }
 
 /// JSON-escape a string for hand-built response and event bodies.
@@ -180,7 +185,7 @@ pub fn active_run_of(db: Db, agent_id: str) -> Option<str> {
 /// call is recorded and the one automatic retry is opened instead; only a
 /// second failure ends the run (Riley's rule, sections 01/03/11).
 /// Returns false when the run has failed and been finished.
-priv fn begin_call(mut core: Core, run_id: str, now: str) -> bool needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn begin_call(mut core: Core, run_id: str, now: str) -> bool needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(ri) = run_idx(core.db, run_id) else { return false }
     let run = core.db.runs[ri].clone()
     let plan = ModelStub.take(mut core.model)
@@ -201,7 +206,7 @@ priv fn begin_call(mut core: Core, run_id: str, now: str) -> bool needs { harnes
 
 /// Finish a run as completed: final message first, terminal event, then
 /// coalescing, then the next queued run may start.
-priv fn finish_completed(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn finish_completed(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(ri) = run_idx(core.db, run_id) else { return }
     let run = core.db.runs[ri].clone()
     let text = match core.rt.get_cloned(run_id) {
@@ -222,7 +227,7 @@ priv fn finish_completed(mut core: Core, run_id: str, now: str) needs { harness.
 }
 
 /// Finish a run as failed with a code from the closed list.
-priv fn finish_failed(mut core: Core, run_id: str, code: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn finish_failed(mut core: Core, run_id: str, code: str, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(ri) = run_idx(core.db, run_id) else { return }
     let run = core.db.runs[ri].clone()
     let text = match core.rt.get_cloned(run_id) {
@@ -247,7 +252,7 @@ priv fn finish_failed(mut core: Core, run_id: str, code: str, now: str) needs { 
 
 /// Finish a run as stopped (user stop, supersede-cancel, or the hard cut
 /// on connection removal). Partial text stays in the session.
-priv fn finish_stopped(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn finish_stopped(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(ri) = run_idx(core.db, run_id) else { return }
     let run = core.db.runs[ri].clone()
     let text = match core.rt.get_cloned(run_id) {
@@ -295,7 +300,7 @@ priv fn complete_gateway_task(mut core: Core, run: Run, text: str, task_state: s
 /// event, and the first model call. For a gateway task this is the atomic
 /// start of section 23: if a supersede for the task is already in the log,
 /// the task is cancelled instead and never starts.
-priv fn start_run(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn start_run(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(ri) = run_idx(core.db, run_id) else { return }
     let run = core.db.runs[ri].clone()
     if run.gateway_task_id is .Some(tid) {
@@ -348,7 +353,7 @@ pub fn task_superseded_after_start(db: Db, task_id: str, started_as_of: u64) -> 
 /// Start queued runs wherever the rules allow: one active run per agent,
 /// the account's concurrency limit across its agents, and a running VM
 /// (kicking off a stub boot otherwise).
-pub fn try_start_runs(mut core: Core, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+pub fn try_start_runs(mut core: Core, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let agent_ids: Vec<str> = []
     for a in core.db.agents { agent_ids.push(a.id.clone()) }
     for agent_id in agent_ids {
@@ -356,7 +361,7 @@ pub fn try_start_runs(mut core: Core, now: str) needs { harness.crypto.Bridge } 
     }
 }
 
-priv fn try_start_agent(mut core: Core, agent_id: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn try_start_agent(mut core: Core, agent_id: str, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     // An active run already occupies this agent.
     for r in core.db.runs {
         if r.agent_id == agent_id && (r.state == "running" || r.state == "stopping") { return }
@@ -384,23 +389,37 @@ priv fn try_start_agent(mut core: Core, agent_id: str, now: str) needs { harness
         start_run(mut core, head_id, now)?
         return
     }
-    // The VM needs a boot. The stub decides the outcome now; the delay
-    // decides when it lands.
-    if core.vm.boot_delay == 0 {
-        if core.vm.fail_boot {
-            core.db.vms[vi].state = "failed"
-            core.db.vms[vi].failure_reason = .Some("boot failed")
-            core.db.vms[vi].updated_at = now.clone()
-            vm_event(mut core.db, agent_id, "failed", .Some("boot failed"), now)?
-            emit(mut core.db, head_id, "run_started", "{\"run_id\":\"${esc(head_id)}\",\"status\":\"working\"}", now)
-            finish_failed(mut core, head_id, "unavailable", now)?
-        } else {
+    // The VM needs a boot. The driver decides how it goes: scripted
+    // boots settle now or through the booting map's countdown, real
+    // boots are set up and configured by the driver and land through
+    // polling.
+    match driver_begin_boot(mut core, agent_id, state.clone(), now) {
+        .Done => {
             complete_boot(mut core, agent_id, state, now)?
             start_run(mut core, head_id, now)?
         }
-        return
+        .Failed(reason) => fail_boot(mut core, agent_id, reason, now)?
+        .Pending => {}
     }
-    core.booting.insert(agent_id.clone(), BootRt { ticks_left: core.vm.boot_delay, will_fail: core.vm.fail_boot, from_state: state })
+}
+
+/// A boot failed, at its start or while landing: the VM record and
+/// lifecycle event carry the reason, and the head queued run fails to
+/// start.
+priv fn fail_boot(mut core: Core, agent_id: str, reason: str, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
+    let .Some(vi) = vm_idx(core.db, agent_id) else { return }
+    core.db.vms[vi].state = "failed"
+    core.db.vms[vi].failure_reason = .Some(reason.clone())
+    core.db.vms[vi].updated_at = now.clone()
+    vm_event(mut core.db, agent_id, "failed", .Some(reason.clone()), now)?
+    for r in core.db.runs {
+        if r.agent_id == agent_id && r.state == "queued" {
+            let rid = r.id.clone()
+            emit(mut core.db, rid, "run_started", "{\"run_id\":\"${esc(rid)}\",\"status\":\"working\"}", now)
+            finish_failed(mut core, rid, "unavailable", now)?
+            break
+        }
+    }
 }
 
 /// Land a finished boot: VM record, lifecycle events, in creation order.
@@ -422,7 +441,7 @@ priv fn complete_boot(mut core: Core, agent_id: str, from_state: str, now: str) 
 /// One engine step: boots land, gateway outbox delivers, queued runs
 /// start, and every running run advances by one scripted step. The server
 /// loop calls this continuously; tests call it directly.
-pub fn pump(mut core: Core, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+pub fn pump(mut core: Core, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     // Deferred coalescing lands one step after a run finished, so a live
     // stream always sees the terminal event in stored form first. The
     // final message row was written at finish time, before any drop.
@@ -433,26 +452,35 @@ pub fn pump(mut core: Core, now: str) needs { harness.crypto.Bridge } fails { st
     core.booting.for_each { k, _ => booting_ids.push(k.clone()) }
     for agent_id in booting_ids {
         let .Some(b) = core.booting.get_cloned(agent_id) else { continue }
+        // A real boot polls its Firecracker API socket.
+        if !b.socket_path.is_empty() {
+            match driver_poll_boot(b.socket_path.clone()) {
+                .Running => {
+                    let _ = core.booting.remove(agent_id)
+                    complete_boot(mut core, agent_id, b.from_state.clone(), now)?
+                }
+                .Failed(reason) => {
+                    let _ = core.booting.remove(agent_id)
+                    fail_boot(mut core, agent_id, reason, now)?
+                }
+                .Pending => {
+                    if b.polls_left <= 1 {
+                        let _ = core.booting.remove(agent_id)
+                        fail_boot(mut core, agent_id, "boot timed out", now)?
+                    } else {
+                        core.booting.insert(agent_id.clone(), BootRt { ticks_left: 0, will_fail: false, from_state: b.from_state.clone(), socket_path: b.socket_path.clone(), polls_left: b.polls_left - 1 })
+                    }
+                }
+            }
+            continue
+        }
         if b.ticks_left > 1 {
-            core.booting.insert(agent_id.clone(), BootRt { ticks_left: b.ticks_left - 1, will_fail: b.will_fail, from_state: b.from_state.clone() })
+            core.booting.insert(agent_id.clone(), BootRt { ticks_left: b.ticks_left - 1, will_fail: b.will_fail, from_state: b.from_state.clone(), socket_path: "", polls_left: 0 })
             continue
         }
         let _ = core.booting.remove(agent_id)
         if b.will_fail {
-            let .Some(vi) = vm_idx(core.db, agent_id) else { continue }
-            core.db.vms[vi].state = "failed"
-            core.db.vms[vi].failure_reason = .Some("boot failed")
-            core.db.vms[vi].updated_at = now.clone()
-            vm_event(mut core.db, agent_id, "failed", .Some("boot failed"), now)?
-            // The head queued run fails to start.
-            for r in core.db.runs {
-                if r.agent_id == agent_id && r.state == "queued" {
-                    let rid = r.id.clone()
-                    emit(mut core.db, rid, "run_started", "{\"run_id\":\"${esc(rid)}\",\"status\":\"working\"}", now)
-                    finish_failed(mut core, rid, "unavailable", now)?
-                    break
-                }
-            }
+            fail_boot(mut core, agent_id, "boot failed", now)?
         } else {
             complete_boot(mut core, agent_id, b.from_state.clone(), now)?
         }
@@ -472,7 +500,7 @@ pub fn pump(mut core: Core, now: str) needs { harness.crypto.Bridge } fails { st
 }
 
 /// Advance one running run by one step, or finish it if it is stopping.
-priv fn step_run(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn step_run(mut core: Core, run_id: str, now: str) needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(ri) = run_idx(core.db, run_id) else { return }
     let run = core.db.runs[ri].clone()
     if run.state == "stopping" {
@@ -546,7 +574,7 @@ pub fn queue_position(db: Db, agent_id: str, run_id: str) -> u64 {
 /// A retried send returns the original run; the same key with a different
 /// body is a conflict. Creates the message and run rows, then tries to
 /// start the run under the queueing rules.
-pub fn send_user_message(mut core: Core, agent_id: str, text: str, client_key: str, now: str) -> SendOutcome needs { harness.crypto.Bridge } fails { std.os.Errno } {
+pub fn send_user_message(mut core: Core, agent_id: str, text: str, client_key: str, now: str) -> SendOutcome needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(si) = session_by_agent_idx(core.db, agent_id) else { return .Conflict }
     let session_id = core.db.sessions[si].id.clone()
     if message_by_client_key_idx(core.db, session_id.clone(), client_key) is .Some(mi) {

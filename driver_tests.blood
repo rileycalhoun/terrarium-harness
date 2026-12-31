@@ -1,0 +1,73 @@
+namespace harness
+
+// Driver tests: the pure path and encoding work, and the real mode's
+// failure honesty (a helper that refuses, and one that does not
+// exist, both fail the boot with the reason on the VM record, never a
+// silent success). The live Firecracker proof runs against
+// terrarium-01 with Ops (VM layer plan V1b), not in this suite.
+
+const DT0: str = "2026-12-31T10:00:00Z"
+
+test "vm paths are per-agent and rooted" {
+    let d = VmDriver.real("/vmroot", "terrarium-vm-helper", "/vmroot/image")
+    let p = vm_paths(d, "agent-1234567890abcdef")
+    assert p.dir == "/vmroot/agent-1234567890abcdef"
+    assert p.chroot == "/vmroot/agent-1234567890abcdef/chroot"
+    assert p.socket == "/vmroot/agent-1234567890abcdef/chroot/firecracker.socket"
+    assert p.tap == "tap-agent-12"
+    assert p.workspace_disk == "/vmroot/agent-1234567890abcdef/workspace.ext4"
+    assert p.root_disk == "/vmroot/agent-1234567890abcdef/chroot/rootfs.ext4"
+    assert p.vsock_uds == "/vmroot/agent-1234567890abcdef/chroot/vsock.sock"
+    assert p.guest_cid >= 3
+}
+
+test "guest cid is stable per agent" {
+    assert guest_cid("agent-1") == guest_cid("agent-1")
+    assert guest_cid("agent-1") >= 3
+    assert guest_cid("agent-1") < 60003
+}
+
+test "args encoding is count then length-prefixed" {
+    let blob = encode_args(["prog", "a", "bc"])
+    // count 3, then (1,"prog") (1,"a") (2,"bc") as u32 LE lengths.
+    assert blob.len() == 4 + (4 + 4) + (4 + 1) + (4 + 2)
+    assert blob[0] == 3 && blob[1] == 0 && blob[2] == 0 && blob[3] == 0
+    assert blob[4] == 4 && blob[8] == 112  // 'p'
+}
+
+priv fn dmk_account(mut core: Core, name: str) -> str needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    let id = new_id(mut core.db)?
+    core.db.accounts.push(Account { id: id.clone(), username: name.clone(), password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: DT0 })
+    id
+}
+
+test "real boot fails honestly when the helper refuses" {
+    provide { harness.crypto.Bridge, harness.HostBridge } {
+        let core = Core.new(DT0)
+        let acct = dmk_account(mut core, "d@example.com")?
+        core.vm = VmDriver.real("/vmroot", "/bin/false", "/vmroot/image")
+        let (agent, _) = hire_agent(mut core, acct, "rex", "helper", DT0)?
+        let out = send_user_message(mut core, agent.clone(), "go", "k1", DT0)?
+        // The send starts the run; the boot failure then fails it, the
+        // same shape the scripted failure test in engine_tests pins.
+        assert out is .Started { .. }
+        let .Some(vi) = vm_idx(core.db, agent.clone()) else { assert false }
+        assert core.db.vms[vi].state == "failed"
+        let .Some(reason) = core.db.vms[vi].failure_reason.clone() else { assert false }
+        assert reason.starts_with("vm setup failed")
+        // The host paths were still recorded before the attempt.
+        assert core.db.vms[vi].socket_path is .Some(_)
+    }
+}
+
+test "real boot fails honestly when the helper is missing" {
+    provide { harness.crypto.Bridge, harness.HostBridge } {
+        let core = Core.new(DT0)
+        let acct = dmk_account(mut core, "e@example.com")?
+        core.vm = VmDriver.real("/vmroot", "/nonexistent/terrarium-vm-helper", "/vmroot/image")
+        let (agent, _) = hire_agent(mut core, acct, "max", "helper", DT0)?
+        let _ = send_user_message(mut core, agent.clone(), "go", "k1", DT0)?
+        let .Some(vi) = vm_idx(core.db, agent.clone()) else { assert false }
+        assert core.db.vms[vi].state == "failed"
+    }
+}

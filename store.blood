@@ -6,9 +6,10 @@ namespace harness
 // SQLite through the Rust bridge (candidate B1, approved by Riley
 // 2026-12-30; the case is ~/workspace/terrarium/sqlite-vetting-case.md).
 // open_db loads the database into these vectors at startup and
-// persist_db writes the whole state back at the server's commit points
-// (see the persistence section at the bottom of this file). A Db built
-// by Db.new is the in-memory store the tests use (store_handle 0).
+// persist_db writes the changes since the last commit back at the
+// server's commit points (see the persistence section at the bottom
+// of this file). A Db built by Db.new is the in-memory store the
+// tests use (store_handle 0).
 
 pub struct Account {
     pub id: str
@@ -397,6 +398,14 @@ pub struct Db {
     /// The bridge's store connection handle, or 0 for the in-memory
     /// store (Db.new). Set only by open_db.
     pub store_handle: u64
+    /// The persistence shadow: one map per table (indexed by the T_
+    /// constants), primary-key hex -> the row's encoded blob, holding
+    /// exactly what the last successful persist wrote. persist_db
+    /// diffs the row vectors against it and writes only the changes;
+    /// open_db builds it from the rows it loads. Unused for the
+    /// in-memory store. See the persistence section at the bottom of
+    /// this file.
+    pub shadow: Vec<Map<str, Vec<u8>>>
 }
 
 /// An empty database: every table empty and no bridge connection
@@ -411,7 +420,7 @@ fn Db.blank() -> Db {
         connections: [], conn_blocks: [], feature_flags: [], flag_changes: [],
         config: [], model_calls: [], mcp_servers: [], skill_audits: [],
         imported_skills: [], host_grants: [], loop_states: [], id_counter: 0,
-        store_handle: 0,
+        store_handle: 0, shadow: empty_shadow(),
     }
 }
 
@@ -790,17 +799,31 @@ test "ids are unique" {
 //
 // How it fits this file's interface: engine, gateway, and api code keep
 // mutating Db's vectors exactly as before. open_db loads every table
-// into those vectors at startup; persist_db writes the whole state back
-// in one bridge transaction at the server's commit points (server.blood:
-// after each request's pumps). A Db with store_handle 0 is the in-memory
-// store the tests use; persist_db and close_db are no-ops for it. A
-// failed open_db is a hard error: there is no fallback to the in-memory
-// store on any path.
+// into those vectors at startup and builds the shadow (Db.shadow) from
+// the loaded rows; persist_db diffs the vectors against the shadow and
+// writes only the changes, in one bridge transaction at the server's
+// commit points (server.blood: after each request's pumps): changed
+// and new rows are put, rows the shadow holds but memory no longer
+// does are deleted through tb_store_delete, and unchanged rows are
+// not written at all. The shadow swaps to the new state only after
+// the commit lands, so a failed persist leaves the old shadow
+// standing and the next persist replays the same diff. A Db with
+// store_handle 0 is the in-memory store the tests use; persist_db
+// and close_db are no-ops for it. A failed open_db is a hard error:
+// there is no fallback to the in-memory store on any path.
 //
-// shortcut: whole-state snapshot persistence, not write-through per
-// mutation. The tables are small per host (one process, section 01), so
-// a snapshot is cheap; the upgrade path is per-operation write-through
-// behind these same functions if a table ever grows teeth.
+// The cost the shadow buys its way out of: a whole-state snapshot
+// persist rewrites every row on every commit, measured at about
+// 159 seconds for a no-change persist at 210k rows (GL-03 stage 0).
+// The diff makes a commit's writes proportional to what changed.
+//
+// shortcut: the shadow doubles the encoded state in memory (the row
+// vectors hold the decoded rows, the shadow their encodings), and
+// persistence is still commit-point diffing, not write-through per
+// mutation. The upgrade path is per-operation write-through behind
+// these same functions (GL-03 stage 3, a decision point, not
+// scheduled) if the shadow's memory or the diff's scan ever grows
+// teeth.
 //
 // Rows cross the FFI in a small typed encoding, one tag byte per field
 // in DDL column order: 0 = NULL, 1 = text (u32 LE length + UTF-8),
@@ -975,6 +998,36 @@ fn dec_real_opt(mut r: std.bytes.Reader) -> Option<Option<f64>> {
 
 // ---- bridge row access ----
 
+/// One empty shadow map per table, indexed by the T_ constants.
+fn empty_shadow() -> Vec<Map<str, Vec<u8>>> {
+    let v: Vec<Map<str, Vec<u8>>> = []
+    for _ in 0..32 { v.push(Map.new<str, Vec<u8>>()) }
+    v
+}
+
+/// One hex digit's value. Shadow keys are always our own hex (see
+/// harness.crypto.hex), so a byte that is not a hex digit decodes
+/// as 0 rather than failing.
+fn hex_nibble(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    0
+}
+
+/// Inverse of harness.crypto.hex. A row's key blob is held in the
+/// shadow under its hex; store_delete needs the blob itself.
+fn unhex(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        out.push(hex_nibble(raw[i]) * 16 + hex_nibble(raw[i + 1]))
+        i += 2
+    }
+    out
+}
+
 fn store_count_of(db: Db, table: u64) -> Option<u64> needs { harness.StoreBridge } {
     let out: Vec<u64> = [0]
     let st = harness.StoreBridge.store_count(db.store_handle, table, mut out.view_of_mut())
@@ -995,21 +1048,40 @@ fn store_get_row(db: Db, table: u64, index: u64) -> Option<Vec<u8>> needs { harn
     .Some(buf)
 }
 
-fn save_accounts(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_ACCOUNTS)
-    if st != ST_OK { return st }
+fn enc_row_accounts(row: Account) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.username)
+    enc_text(mut b, row.password_hash)
+    enc_u64(mut b, row.concurrency_limit)
+    enc_bool(mut b, row.in_first_stage)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_accounts(row: Account) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_accounts(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_ACCOUNTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.accounts {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.username)
-        enc_text(mut b, row.password_hash)
-        enc_u64(mut b, row.concurrency_limit)
-        enc_bool(mut b, row.in_first_stage)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_ACCOUNTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_accounts(row)
+        let khex = harness.crypto.hex(key_accounts(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_ACCOUNTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_ACCOUNTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_accounts(blob: [u8]) -> Option<Account> {
@@ -1029,20 +1101,39 @@ fn load_accounts(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_invites(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_INVITES)
-    if st != ST_OK { return st }
+fn enc_row_invites(row: Invite) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.code)
+    enc_text(mut b, row.created_at)
+    enc_text_opt(mut b, row.redeemed_by_account_id)
+    enc_text_opt(mut b, row.redeemed_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_invites(row: Invite) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_invites(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_INVITES]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.invites {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.code)
-        enc_text(mut b, row.created_at)
-        enc_text_opt(mut b, row.redeemed_by_account_id)
-        enc_text_opt(mut b, row.redeemed_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_INVITES, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_invites(row)
+        let khex = harness.crypto.hex(key_invites(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_INVITES, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_INVITES, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_invites(blob: [u8]) -> Option<Invite> {
@@ -1062,22 +1153,41 @@ fn load_invites(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_device_tokens(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_DEVICE_TOKENS)
-    if st != ST_OK { return st }
+fn enc_row_device_tokens(row: DeviceToken) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.account_id)
+    enc_text(mut b, row.token_hash)
+    enc_text_opt(mut b, row.device_label)
+    enc_text_opt(mut b, row.push_token)
+    enc_text(mut b, row.created_at)
+    enc_text_opt(mut b, row.revoked_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_device_tokens(row: DeviceToken) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_device_tokens(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_DEVICE_TOKENS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.device_tokens {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.account_id)
-        enc_text(mut b, row.token_hash)
-        enc_text_opt(mut b, row.device_label)
-        enc_text_opt(mut b, row.push_token)
-        enc_text(mut b, row.created_at)
-        enc_text_opt(mut b, row.revoked_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_DEVICE_TOKENS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_device_tokens(row)
+        let khex = harness.crypto.hex(key_device_tokens(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_DEVICE_TOKENS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_DEVICE_TOKENS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_device_tokens(blob: [u8]) -> Option<DeviceToken> {
@@ -1097,20 +1207,39 @@ fn load_device_tokens(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_router_keys(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_ROUTER_KEYS)
-    if st != ST_OK { return st }
+fn enc_row_router_keys(row: RouterKey) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.account_id)
+    enc_text(mut b, row.label)
+    enc_text(mut b, row.secret_ref)
+    enc_text(mut b, row.created_at)
+    enc_text_opt(mut b, row.revoked_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_router_keys(row: RouterKey) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.account_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_router_keys(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_ROUTER_KEYS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.router_keys {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.account_id)
-        enc_text(mut b, row.label)
-        enc_text(mut b, row.secret_ref)
-        enc_text(mut b, row.created_at)
-        enc_text_opt(mut b, row.revoked_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_ROUTER_KEYS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_router_keys(row)
+        let khex = harness.crypto.hex(key_router_keys(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_ROUTER_KEYS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_ROUTER_KEYS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_router_keys(blob: [u8]) -> Option<RouterKey> {
@@ -1130,23 +1259,42 @@ fn load_router_keys(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_agents(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_AGENTS)
-    if st != ST_OK { return st }
+fn enc_row_agents(row: Agent) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.account_id)
+    enc_text(mut b, row.name)
+    enc_text(mut b, row.role_prompt)
+    enc_bool(mut b, row.is_host_agent)
+    enc_text_opt(mut b, row.gateway_token_hash)
+    enc_text_opt(mut b, row.catalog_build_error)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_agents(row: Agent) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_agents(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_AGENTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.agents {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.account_id)
-        enc_text(mut b, row.name)
-        enc_text(mut b, row.role_prompt)
-        enc_bool(mut b, row.is_host_agent)
-        enc_text_opt(mut b, row.gateway_token_hash)
-        enc_text_opt(mut b, row.catalog_build_error)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_AGENTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_agents(row)
+        let khex = harness.crypto.hex(key_agents(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_AGENTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_AGENTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_agents(blob: [u8]) -> Option<Agent> {
@@ -1166,30 +1314,49 @@ fn load_agents(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_vms(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_VMS)
-    if st != ST_OK { return st }
+fn enc_row_vms(row: Vm) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.state)
+    enc_bool(mut b, row.deleting)
+    enc_text_opt(mut b, row.failure_reason)
+    enc_u64(mut b, row.vcpu)
+    enc_u64(mut b, row.ram_mib)
+    enc_u64(mut b, row.disk_gib)
+    enc_text(mut b, row.image_hash)
+    enc_text_opt(mut b, row.tap_name)
+    enc_text_opt(mut b, row.socket_path)
+    enc_text_opt(mut b, row.chroot_path)
+    enc_text_opt(mut b, row.workspace_disk_path)
+    enc_text_opt(mut b, row.root_disk_path)
+    enc_text(mut b, row.created_at)
+    enc_text(mut b, row.updated_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_vms(row: Vm) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.agent_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_vms(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_VMS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.vms {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.state)
-        enc_bool(mut b, row.deleting)
-        enc_text_opt(mut b, row.failure_reason)
-        enc_u64(mut b, row.vcpu)
-        enc_u64(mut b, row.ram_mib)
-        enc_u64(mut b, row.disk_gib)
-        enc_text(mut b, row.image_hash)
-        enc_text_opt(mut b, row.tap_name)
-        enc_text_opt(mut b, row.socket_path)
-        enc_text_opt(mut b, row.chroot_path)
-        enc_text_opt(mut b, row.workspace_disk_path)
-        enc_text_opt(mut b, row.root_disk_path)
-        enc_text(mut b, row.created_at)
-        enc_text(mut b, row.updated_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_VMS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_vms(row)
+        let khex = harness.crypto.hex(key_vms(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_VMS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_VMS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_vms(blob: [u8]) -> Option<Vm> {
@@ -1209,22 +1376,41 @@ fn load_vms(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_vm_events(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_VM_EVENTS)
-    if st != ST_OK { return st }
+fn enc_row_vm_events(row: VmEvent) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.event)
+    enc_text_opt(mut b, row.detail)
+    enc_i64_opt(mut b, row.duration_ms)
+    enc_i64_opt(mut b, row.fc_memory_bytes)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_vm_events(row: VmEvent) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_vm_events(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_VM_EVENTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.vm_events {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.event)
-        enc_text_opt(mut b, row.detail)
-        enc_i64_opt(mut b, row.duration_ms)
-        enc_i64_opt(mut b, row.fc_memory_bytes)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_VM_EVENTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_vm_events(row)
+        let khex = harness.crypto.hex(key_vm_events(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_VM_EVENTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_VM_EVENTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_vm_events(blob: [u8]) -> Option<VmEvent> {
@@ -1244,23 +1430,42 @@ fn load_vm_events(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_snapshots(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_SNAPSHOTS)
-    if st != ST_OK { return st }
+fn enc_row_snapshots(row: SnapshotRow) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.chain_id)
+    enc_u64(mut b, row.seq_in_chain)
+    enc_text(mut b, row.kind)
+    enc_text(mut b, row.file_path)
+    enc_text(mut b, row.hash)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_snapshots(row: SnapshotRow) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_snapshots(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_SNAPSHOTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.snapshots {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.chain_id)
-        enc_u64(mut b, row.seq_in_chain)
-        enc_text(mut b, row.kind)
-        enc_text(mut b, row.file_path)
-        enc_text(mut b, row.hash)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_SNAPSHOTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_snapshots(row)
+        let khex = harness.crypto.hex(key_snapshots(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_SNAPSHOTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_SNAPSHOTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_snapshots(blob: [u8]) -> Option<SnapshotRow> {
@@ -1280,20 +1485,39 @@ fn load_snapshots(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_sessions(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_SESSIONS)
-    if st != ST_OK { return st }
+fn enc_row_sessions(row: Session) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.agent_id)
+    enc_text_opt(mut b, row.last_read_at)
+    enc_text_opt(mut b, row.needs_you_dismissed_at)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_sessions(row: Session) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_sessions(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_SESSIONS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.sessions {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.agent_id)
-        enc_text_opt(mut b, row.last_read_at)
-        enc_text_opt(mut b, row.needs_you_dismissed_at)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_SESSIONS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_sessions(row)
+        let khex = harness.crypto.hex(key_sessions(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_SESSIONS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_SESSIONS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_sessions(blob: [u8]) -> Option<Session> {
@@ -1313,25 +1537,44 @@ fn load_sessions(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_messages(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_MESSAGES)
-    if st != ST_OK { return st }
+fn enc_row_messages(row: Message) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.session_id)
+    enc_u64(mut b, row.seq)
+    enc_text(mut b, row.kind)
+    enc_text_opt(mut b, row.from_agent_id)
+    enc_text_opt(mut b, row.run_id)
+    enc_text(mut b, row.body)
+    enc_text_opt(mut b, row.client_key)
+    enc_text_opt(mut b, row.client_key_body_hash)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_messages(row: Message) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_messages(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_MESSAGES]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.messages {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.session_id)
-        enc_u64(mut b, row.seq)
-        enc_text(mut b, row.kind)
-        enc_text_opt(mut b, row.from_agent_id)
-        enc_text_opt(mut b, row.run_id)
-        enc_text(mut b, row.body)
-        enc_text_opt(mut b, row.client_key)
-        enc_text_opt(mut b, row.client_key_body_hash)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_MESSAGES, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_messages(row)
+        let khex = harness.crypto.hex(key_messages(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_MESSAGES, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_MESSAGES, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_messages(blob: [u8]) -> Option<Message> {
@@ -1351,32 +1594,51 @@ fn load_messages(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_runs(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_RUNS)
-    if st != ST_OK { return st }
+fn enc_row_runs(row: Run) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.session_id)
+    enc_text(mut b, row.kind)
+    enc_text_opt(mut b, row.parent_run_id)
+    enc_text_opt(mut b, row.brief)
+    enc_text_opt(mut b, row.gateway_task_id)
+    enc_text(mut b, row.state)
+    enc_text_opt(mut b, row.error_code)
+    enc_text_opt(mut b, row.started_at)
+    enc_text_opt(mut b, row.ended_at)
+    enc_u64_opt(mut b, row.total_calls)
+    enc_u64_opt(mut b, row.total_input_tokens)
+    enc_u64_opt(mut b, row.total_output_tokens)
+    enc_u64_opt(mut b, row.total_cache_read_tokens)
+    enc_real_opt(mut b, row.wall_seconds)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_runs(row: Run) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_runs(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_RUNS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.runs {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.session_id)
-        enc_text(mut b, row.kind)
-        enc_text_opt(mut b, row.parent_run_id)
-        enc_text_opt(mut b, row.brief)
-        enc_text_opt(mut b, row.gateway_task_id)
-        enc_text(mut b, row.state)
-        enc_text_opt(mut b, row.error_code)
-        enc_text_opt(mut b, row.started_at)
-        enc_text_opt(mut b, row.ended_at)
-        enc_u64_opt(mut b, row.total_calls)
-        enc_u64_opt(mut b, row.total_input_tokens)
-        enc_u64_opt(mut b, row.total_output_tokens)
-        enc_u64_opt(mut b, row.total_cache_read_tokens)
-        enc_real_opt(mut b, row.wall_seconds)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_RUNS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_runs(row)
+        let khex = harness.crypto.hex(key_runs(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_RUNS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_RUNS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_runs(blob: [u8]) -> Option<Run> {
@@ -1396,20 +1658,40 @@ fn load_runs(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_run_events(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_RUN_EVENTS)
-    if st != ST_OK { return st }
+fn enc_row_run_events(row: RunEvent) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.run_id)
+    enc_u64(mut b, row.seq)
+    enc_text(mut b, row.type)
+    enc_text(mut b, row.data)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_run_events(row: RunEvent) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.run_id)
+    enc_u64(mut b, row.seq)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_run_events(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_RUN_EVENTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.run_events {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.run_id)
-        enc_u64(mut b, row.seq)
-        enc_text(mut b, row.type)
-        enc_text(mut b, row.data)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_RUN_EVENTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_run_events(row)
+        let khex = harness.crypto.hex(key_run_events(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_RUN_EVENTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_RUN_EVENTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_run_events(blob: [u8]) -> Option<RunEvent> {
@@ -1429,25 +1711,44 @@ fn load_run_events(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_tool_calls(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_TOOL_CALLS)
-    if st != ST_OK { return st }
+fn enc_row_tool_calls(row: ToolCall) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.run_id)
+    enc_u64(mut b, row.seq)
+    enc_text(mut b, row.command)
+    enc_text(mut b, row.outcome)
+    enc_i64_opt(mut b, row.exit_code)
+    enc_text_opt(mut b, row.output)
+    enc_text_opt(mut b, row.spill_path)
+    enc_text(mut b, row.started_at)
+    enc_text_opt(mut b, row.ended_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_tool_calls(row: ToolCall) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_tool_calls(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_TOOL_CALLS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.tool_calls {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.run_id)
-        enc_u64(mut b, row.seq)
-        enc_text(mut b, row.command)
-        enc_text(mut b, row.outcome)
-        enc_i64_opt(mut b, row.exit_code)
-        enc_text_opt(mut b, row.output)
-        enc_text_opt(mut b, row.spill_path)
-        enc_text(mut b, row.started_at)
-        enc_text_opt(mut b, row.ended_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_TOOL_CALLS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_tool_calls(row)
+        let khex = harness.crypto.hex(key_tool_calls(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_TOOL_CALLS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_TOOL_CALLS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_tool_calls(blob: [u8]) -> Option<ToolCall> {
@@ -1467,20 +1768,39 @@ fn load_tool_calls(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_gw_contexts(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_CONTEXTS)
-    if st != ST_OK { return st }
+fn enc_row_gw_contexts(row: GwContext) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.context_id)
+    enc_text(mut b, row.agent_a_id)
+    enc_text(mut b, row.agent_b_id)
+    enc_u64(mut b, row.last_seq)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_gw_contexts(row: GwContext) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.context_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_gw_contexts(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_GW_CONTEXTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.gw_contexts {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.context_id)
-        enc_text(mut b, row.agent_a_id)
-        enc_text(mut b, row.agent_b_id)
-        enc_u64(mut b, row.last_seq)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_GW_CONTEXTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_gw_contexts(row)
+        let khex = harness.crypto.hex(key_gw_contexts(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_GW_CONTEXTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_GW_CONTEXTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_gw_contexts(blob: [u8]) -> Option<GwContext> {
@@ -1500,25 +1820,44 @@ fn load_gw_contexts(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_gw_log(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_LOG)
-    if st != ST_OK { return st }
+fn enc_row_gw_log(row: GwLog) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.context_id)
+    enc_u64(mut b, row.seq)
+    enc_text(mut b, row.sender_agent_id)
+    enc_text(mut b, row.message_id)
+    enc_text_opt(mut b, row.task_id)
+    enc_text_opt(mut b, row.supersedes_message_id)
+    enc_text_opt(mut b, row.supersedes_task_id)
+    enc_text(mut b, row.body)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_gw_log(row: GwLog) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_gw_log(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_GW_LOG]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.gw_log {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.context_id)
-        enc_u64(mut b, row.seq)
-        enc_text(mut b, row.sender_agent_id)
-        enc_text(mut b, row.message_id)
-        enc_text_opt(mut b, row.task_id)
-        enc_text_opt(mut b, row.supersedes_message_id)
-        enc_text_opt(mut b, row.supersedes_task_id)
-        enc_text(mut b, row.body)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_GW_LOG, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_gw_log(row)
+        let khex = harness.crypto.hex(key_gw_log(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_GW_LOG, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_GW_LOG, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_gw_log(blob: [u8]) -> Option<GwLog> {
@@ -1538,27 +1877,46 @@ fn load_gw_log(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_gw_tasks(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_TASKS)
-    if st != ST_OK { return st }
+fn enc_row_gw_tasks(row: GwTask) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.task_id)
+    enc_text(mut b, row.context_id)
+    enc_text(mut b, row.sender_agent_id)
+    enc_text(mut b, row.receiver_agent_id)
+    enc_text(mut b, row.state)
+    enc_text_opt(mut b, row.rejection_reason)
+    enc_text_opt(mut b, row.run_id)
+    enc_u64_opt(mut b, row.started_as_of_seq)
+    enc_bool(mut b, row.completed_under_superseded)
+    enc_text_opt(mut b, row.result)
+    enc_text(mut b, row.created_at)
+    enc_text(mut b, row.updated_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_gw_tasks(row: GwTask) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.task_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_gw_tasks(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_GW_TASKS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.gw_tasks {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.task_id)
-        enc_text(mut b, row.context_id)
-        enc_text(mut b, row.sender_agent_id)
-        enc_text(mut b, row.receiver_agent_id)
-        enc_text(mut b, row.state)
-        enc_text_opt(mut b, row.rejection_reason)
-        enc_text_opt(mut b, row.run_id)
-        enc_u64_opt(mut b, row.started_as_of_seq)
-        enc_bool(mut b, row.completed_under_superseded)
-        enc_text_opt(mut b, row.result)
-        enc_text(mut b, row.created_at)
-        enc_text(mut b, row.updated_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_GW_TASKS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_gw_tasks(row)
+        let khex = harness.crypto.hex(key_gw_tasks(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_GW_TASKS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_GW_TASKS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_gw_tasks(blob: [u8]) -> Option<GwTask> {
@@ -1578,21 +1936,40 @@ fn load_gw_tasks(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_gw_outbox(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_OUTBOX)
-    if st != ST_OK { return st }
+fn enc_row_gw_outbox(row: GwOutbox) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.context_id)
+    enc_text(mut b, row.sender_agent_id)
+    enc_text(mut b, row.message_id)
+    enc_text_opt(mut b, row.task_id)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_gw_outbox(row: GwOutbox) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_gw_outbox(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_GW_OUTBOX]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.gw_outbox {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.context_id)
-        enc_text(mut b, row.sender_agent_id)
-        enc_text(mut b, row.message_id)
-        enc_text_opt(mut b, row.task_id)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_GW_OUTBOX, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_gw_outbox(row)
+        let khex = harness.crypto.hex(key_gw_outbox(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_GW_OUTBOX, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_GW_OUTBOX, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_gw_outbox(blob: [u8]) -> Option<GwOutbox> {
@@ -1612,22 +1989,44 @@ fn load_gw_outbox(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_gw_dedupe(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_DEDUPE)
-    if st != ST_OK { return st }
+fn enc_row_gw_dedupe(row: GwDedupe) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.sender_agent_id)
+    enc_text(mut b, row.receiver_agent_id)
+    enc_text(mut b, row.context_id)
+    enc_text(mut b, row.message_id)
+    enc_text_opt(mut b, row.task_id)
+    enc_text(mut b, row.body_hash)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_gw_dedupe(row: GwDedupe) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.sender_agent_id)
+    enc_text(mut b, row.receiver_agent_id)
+    enc_text(mut b, row.context_id)
+    enc_text(mut b, row.message_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_gw_dedupe(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_GW_DEDUPE]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.gw_dedupe {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.sender_agent_id)
-        enc_text(mut b, row.receiver_agent_id)
-        enc_text(mut b, row.context_id)
-        enc_text(mut b, row.message_id)
-        enc_text_opt(mut b, row.task_id)
-        enc_text(mut b, row.body_hash)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_GW_DEDUPE, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_gw_dedupe(row)
+        let khex = harness.crypto.hex(key_gw_dedupe(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_GW_DEDUPE, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_GW_DEDUPE, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_gw_dedupe(blob: [u8]) -> Option<GwDedupe> {
@@ -1647,18 +2046,38 @@ fn load_gw_dedupe(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_gw_delivery(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_DELIVERY)
-    if st != ST_OK { return st }
+fn enc_row_gw_delivery(row: GwDelivery) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.context_id)
+    enc_text(mut b, row.agent_id)
+    enc_u64(mut b, row.delivered_seq)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_gw_delivery(row: GwDelivery) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.context_id)
+    enc_text(mut b, row.agent_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_gw_delivery(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_GW_DELIVERY]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.gw_delivery {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.context_id)
-        enc_text(mut b, row.agent_id)
-        enc_u64(mut b, row.delivered_seq)
-        st = harness.StoreBridge.store_put(db.store_handle, T_GW_DELIVERY, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_gw_delivery(row)
+        let khex = harness.crypto.hex(key_gw_delivery(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_GW_DELIVERY, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_GW_DELIVERY, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_gw_delivery(blob: [u8]) -> Option<GwDelivery> {
@@ -1678,27 +2097,46 @@ fn load_gw_delivery(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_gw_audit(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_GW_AUDIT)
-    if st != ST_OK { return st }
+fn enc_row_gw_audit(row: GwAudit) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text_opt(mut b, row.context_id)
+    enc_text_opt(mut b, row.sender_agent_id)
+    enc_text_opt(mut b, row.receiver_agent_id)
+    enc_text_opt(mut b, row.account_a_id)
+    enc_text_opt(mut b, row.account_b_id)
+    enc_u64_opt(mut b, row.seq)
+    enc_text_opt(mut b, row.message_id)
+    enc_text_opt(mut b, row.task_id)
+    enc_text(mut b, row.outcome)
+    enc_text_opt(mut b, row.rejection_reason)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_gw_audit(row: GwAudit) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_gw_audit(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_GW_AUDIT]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.gw_audit {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text_opt(mut b, row.context_id)
-        enc_text_opt(mut b, row.sender_agent_id)
-        enc_text_opt(mut b, row.receiver_agent_id)
-        enc_text_opt(mut b, row.account_a_id)
-        enc_text_opt(mut b, row.account_b_id)
-        enc_u64_opt(mut b, row.seq)
-        enc_text_opt(mut b, row.message_id)
-        enc_text_opt(mut b, row.task_id)
-        enc_text(mut b, row.outcome)
-        enc_text_opt(mut b, row.rejection_reason)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_GW_AUDIT, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_gw_audit(row)
+        let khex = harness.crypto.hex(key_gw_audit(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_GW_AUDIT, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_GW_AUDIT, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_gw_audit(blob: [u8]) -> Option<GwAudit> {
@@ -1718,23 +2156,42 @@ fn load_gw_audit(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_conn_requests(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONN_REQUESTS)
-    if st != ST_OK { return st }
+fn enc_row_conn_requests(row: ConnRequest) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.from_agent_id)
+    enc_text(mut b, row.to_agent_id)
+    enc_text_opt(mut b, row.note)
+    enc_text(mut b, row.state)
+    enc_text(mut b, row.created_at)
+    enc_text(mut b, row.expires_at)
+    enc_text_opt(mut b, row.decided_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_conn_requests(row: ConnRequest) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_conn_requests(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_CONN_REQUESTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.conn_requests {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.from_agent_id)
-        enc_text(mut b, row.to_agent_id)
-        enc_text_opt(mut b, row.note)
-        enc_text(mut b, row.state)
-        enc_text(mut b, row.created_at)
-        enc_text(mut b, row.expires_at)
-        enc_text_opt(mut b, row.decided_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_CONN_REQUESTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_conn_requests(row)
+        let khex = harness.crypto.hex(key_conn_requests(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_CONN_REQUESTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_CONN_REQUESTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_conn_requests(blob: [u8]) -> Option<ConnRequest> {
@@ -1754,19 +2211,38 @@ fn load_conn_requests(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_connections(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONNECTIONS)
-    if st != ST_OK { return st }
+fn enc_row_connections(row: Connection) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.agent_a_id)
+    enc_text(mut b, row.agent_b_id)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_connections(row: Connection) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_connections(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_CONNECTIONS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.connections {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.agent_a_id)
-        enc_text(mut b, row.agent_b_id)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_CONNECTIONS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_connections(row)
+        let khex = harness.crypto.hex(key_connections(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_CONNECTIONS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_CONNECTIONS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_connections(blob: [u8]) -> Option<Connection> {
@@ -1786,19 +2262,38 @@ fn load_connections(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_conn_blocks(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONN_BLOCKS)
-    if st != ST_OK { return st }
+fn enc_row_conn_blocks(row: ConnBlock) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.blocking_agent_id)
+    enc_text(mut b, row.blocked_agent_id)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_conn_blocks(row: ConnBlock) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_conn_blocks(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_CONN_BLOCKS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.conn_blocks {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.blocking_agent_id)
-        enc_text(mut b, row.blocked_agent_id)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_CONN_BLOCKS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_conn_blocks(row)
+        let khex = harness.crypto.hex(key_conn_blocks(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_CONN_BLOCKS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_CONN_BLOCKS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_conn_blocks(blob: [u8]) -> Option<ConnBlock> {
@@ -1818,20 +2313,39 @@ fn load_conn_blocks(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_feature_flags(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_FEATURE_FLAGS)
-    if st != ST_OK { return st }
+fn enc_row_feature_flags(row: FeatureFlag) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.name)
+    enc_bool(mut b, row.enabled)
+    enc_u64(mut b, row.rollout_percent)
+    enc_text(mut b, row.updated_at)
+    enc_text(mut b, row.updated_by)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_feature_flags(row: FeatureFlag) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_feature_flags(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_FEATURE_FLAGS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.feature_flags {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.name)
-        enc_bool(mut b, row.enabled)
-        enc_u64(mut b, row.rollout_percent)
-        enc_text(mut b, row.updated_at)
-        enc_text(mut b, row.updated_by)
-        st = harness.StoreBridge.store_put(db.store_handle, T_FEATURE_FLAGS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_feature_flags(row)
+        let khex = harness.crypto.hex(key_feature_flags(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_FEATURE_FLAGS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_FEATURE_FLAGS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_feature_flags(blob: [u8]) -> Option<FeatureFlag> {
@@ -1851,21 +2365,40 @@ fn load_feature_flags(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_flag_changes(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_FLAG_CHANGES)
-    if st != ST_OK { return st }
+fn enc_row_flag_changes(row: FlagChange) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.flag_name)
+    enc_text(mut b, row.old_value)
+    enc_text(mut b, row.new_value)
+    enc_text(mut b, row.changed_by)
+    enc_text(mut b, row.changed_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_flag_changes(row: FlagChange) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_flag_changes(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_FLAG_CHANGES]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.flag_changes {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.flag_name)
-        enc_text(mut b, row.old_value)
-        enc_text(mut b, row.new_value)
-        enc_text(mut b, row.changed_by)
-        enc_text(mut b, row.changed_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_FLAG_CHANGES, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_flag_changes(row)
+        let khex = harness.crypto.hex(key_flag_changes(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_FLAG_CHANGES, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_FLAG_CHANGES, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_flag_changes(blob: [u8]) -> Option<FlagChange> {
@@ -1885,19 +2418,38 @@ fn load_flag_changes(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_config(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_CONFIG)
-    if st != ST_OK { return st }
+fn enc_row_config(row: ConfigRow) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.key)
+    enc_text(mut b, row.value)
+    enc_text(mut b, row.updated_at)
+    enc_text(mut b, row.updated_by)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_config(row: ConfigRow) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.key)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_config(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_CONFIG]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.config {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.key)
-        enc_text(mut b, row.value)
-        enc_text(mut b, row.updated_at)
-        enc_text(mut b, row.updated_by)
-        st = harness.StoreBridge.store_put(db.store_handle, T_CONFIG, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_config(row)
+        let khex = harness.crypto.hex(key_config(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_CONFIG, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_CONFIG, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_config(blob: [u8]) -> Option<ConfigRow> {
@@ -1917,28 +2469,47 @@ fn load_config(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_model_calls(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_MODEL_CALLS)
-    if st != ST_OK { return st }
+fn enc_row_model_calls(row: ModelCall) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.run_id)
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.account_id)
+    enc_bool(mut b, row.is_retry)
+    enc_text(mut b, row.model)
+    enc_u64(mut b, row.input_tokens)
+    enc_u64(mut b, row.output_tokens)
+    enc_u64(mut b, row.cache_read_tokens)
+    enc_u64(mut b, row.cache_miss_tokens)
+    enc_bool(mut b, row.cache_reported)
+    enc_u64(mut b, row.latency_ms)
+    enc_text(mut b, row.created_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_model_calls(row: ModelCall) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_model_calls(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_MODEL_CALLS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.model_calls {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.run_id)
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.account_id)
-        enc_bool(mut b, row.is_retry)
-        enc_text(mut b, row.model)
-        enc_u64(mut b, row.input_tokens)
-        enc_u64(mut b, row.output_tokens)
-        enc_u64(mut b, row.cache_read_tokens)
-        enc_u64(mut b, row.cache_miss_tokens)
-        enc_bool(mut b, row.cache_reported)
-        enc_u64(mut b, row.latency_ms)
-        enc_text(mut b, row.created_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_MODEL_CALLS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_model_calls(row)
+        let khex = harness.crypto.hex(key_model_calls(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_MODEL_CALLS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_MODEL_CALLS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_model_calls(blob: [u8]) -> Option<ModelCall> {
@@ -1958,24 +2529,44 @@ fn load_model_calls(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_mcp_servers(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_MCP_SERVERS)
-    if st != ST_OK { return st }
+fn enc_row_mcp_servers(row: McpServer) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.server_name)
+    enc_text(mut b, row.pinned_version)
+    enc_text(mut b, row.tool_list_hash)
+    enc_text(mut b, row.enabled_toolsets)
+    enc_text(mut b, row.state)
+    enc_text_opt(mut b, row.credential_secret_ref)
+    enc_text_opt(mut b, row.credential_rotated_at)
+    enc_text(mut b, row.updated_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_mcp_servers(row: McpServer) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.server_name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_mcp_servers(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_MCP_SERVERS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.mcp_servers {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.server_name)
-        enc_text(mut b, row.pinned_version)
-        enc_text(mut b, row.tool_list_hash)
-        enc_text(mut b, row.enabled_toolsets)
-        enc_text(mut b, row.state)
-        enc_text_opt(mut b, row.credential_secret_ref)
-        enc_text_opt(mut b, row.credential_rotated_at)
-        enc_text(mut b, row.updated_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_MCP_SERVERS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_mcp_servers(row)
+        let khex = harness.crypto.hex(key_mcp_servers(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_MCP_SERVERS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_MCP_SERVERS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_mcp_servers(blob: [u8]) -> Option<McpServer> {
@@ -1995,26 +2586,45 @@ fn load_mcp_servers(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_skill_audits(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_SKILL_AUDITS)
-    if st != ST_OK { return st }
+fn enc_row_skill_audits(row: SkillAudit) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.skill_name)
+    enc_text(mut b, row.source_repo)
+    enc_text(mut b, row.path_in_repo)
+    enc_text(mut b, row.pinned_sha)
+    enc_text(mut b, row.auditor)
+    enc_text(mut b, row.audited_at)
+    enc_text(mut b, row.outcome)
+    enc_text(mut b, row.license)
+    enc_text(mut b, row.notes_and_strips)
+    enc_text(mut b, row.verification_notes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_skill_audits(row: SkillAudit) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_skill_audits(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_SKILL_AUDITS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.skill_audits {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.skill_name)
-        enc_text(mut b, row.source_repo)
-        enc_text(mut b, row.path_in_repo)
-        enc_text(mut b, row.pinned_sha)
-        enc_text(mut b, row.auditor)
-        enc_text(mut b, row.audited_at)
-        enc_text(mut b, row.outcome)
-        enc_text(mut b, row.license)
-        enc_text(mut b, row.notes_and_strips)
-        enc_text(mut b, row.verification_notes)
-        st = harness.StoreBridge.store_put(db.store_handle, T_SKILL_AUDITS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_skill_audits(row)
+        let khex = harness.crypto.hex(key_skill_audits(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_SKILL_AUDITS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_SKILL_AUDITS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_skill_audits(blob: [u8]) -> Option<SkillAudit> {
@@ -2034,21 +2644,40 @@ fn load_skill_audits(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_imported_skills(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_IMPORTED_SKILLS)
-    if st != ST_OK { return st }
+fn enc_row_imported_skills(row: ImportedSkill) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.skill_name)
+    enc_text(mut b, row.audit_record_id)
+    enc_text(mut b, row.files_hash)
+    enc_text(mut b, row.imported_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_imported_skills(row: ImportedSkill) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_imported_skills(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_IMPORTED_SKILLS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.imported_skills {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.skill_name)
-        enc_text(mut b, row.audit_record_id)
-        enc_text(mut b, row.files_hash)
-        enc_text(mut b, row.imported_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_IMPORTED_SKILLS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_imported_skills(row)
+        let khex = harness.crypto.hex(key_imported_skills(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_IMPORTED_SKILLS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_IMPORTED_SKILLS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_imported_skills(blob: [u8]) -> Option<ImportedSkill> {
@@ -2068,21 +2697,40 @@ fn load_imported_skills(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_host_grants(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_HOST_GRANTS)
-    if st != ST_OK { return st }
+fn enc_row_host_grants(row: HostGrant) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    enc_text(mut b, row.agent_id)
+    enc_text(mut b, row.host_account)
+    enc_text(mut b, row.key_fingerprint)
+    enc_text(mut b, row.granted_at)
+    enc_text_opt(mut b, row.revoked_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_host_grants(row: HostGrant) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_host_grants(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_HOST_GRANTS]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.host_grants {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.id)
-        enc_text(mut b, row.agent_id)
-        enc_text(mut b, row.host_account)
-        enc_text(mut b, row.key_fingerprint)
-        enc_text(mut b, row.granted_at)
-        enc_text_opt(mut b, row.revoked_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_HOST_GRANTS, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_host_grants(row)
+        let khex = harness.crypto.hex(key_host_grants(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_HOST_GRANTS, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_HOST_GRANTS, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_host_grants(blob: [u8]) -> Option<HostGrant> {
@@ -2102,20 +2750,39 @@ fn load_host_grants(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
-fn save_loop_states(db: Db) -> i32 needs { harness.StoreBridge } {
-    let st = harness.StoreBridge.store_clear(db.store_handle, T_LOOP_STATES)
-    if st != ST_OK { return st }
+fn enc_row_loop_states(row: LoopState) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.agent_id)
+    enc_bool(mut b, row.dirty)
+    enc_text_opt(mut b, row.last_after_run_pass_at)
+    enc_text_opt(mut b, row.last_memory_pass_at)
+    enc_text_opt(mut b, row.last_dreaming_pass_at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn key_loop_states(row: LoopState) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    enc_text(mut b, row.agent_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn diff_loop_states(db: Db) -> Option<Map<str, Vec<u8>>> needs { harness.StoreBridge } {
+    let old = db.shadow[T_LOOP_STATES]
+    let staged = Map.new<str, Vec<u8>>()
     for row in db.loop_states {
-        let b = std.bytes.Bytes.new()
-        enc_text(mut b, row.agent_id)
-        enc_bool(mut b, row.dirty)
-        enc_text_opt(mut b, row.last_after_run_pass_at)
-        enc_text_opt(mut b, row.last_memory_pass_at)
-        enc_text_opt(mut b, row.last_dreaming_pass_at)
-        st = harness.StoreBridge.store_put(db.store_handle, T_LOOP_STATES, b.view_of())
-        if st != ST_OK { return st }
+        let blob = enc_row_loop_states(row)
+        let khex = harness.crypto.hex(key_loop_states(row).view_of())
+        let changed = match old.lookup(khex) {
+            .Some(prev) => prev != blob,
+            .None => true,
+        }
+        if changed && harness.StoreBridge.store_put(db.store_handle, T_LOOP_STATES, blob.view_of()) != ST_OK { return .None }
+        staged.insert(khex, blob)
     }
-    ST_OK
+    for k in old.keys_view() {
+        if !staged.contains(k) && store_delete(db, T_LOOP_STATES, unhex(k).view_of()) != ST_OK { return .None }
+    }
+    .Some(staged)
 }
 
 fn dec_row_loop_states(blob: [u8]) -> Option<LoopState> {
@@ -2171,6 +2838,44 @@ fn load_all(mut db: Db) -> bool needs { harness.StoreBridge } {
     true
 }
 
+/// Build the shadow from the rows load_all just read: each
+/// loaded row encoded exactly as the diff path encodes it,
+/// under its key's hex. Runs once at open; persist_db keeps
+/// the shadow current from there.
+fn shadow_rebuild(mut db: Db) {
+    for row in db.accounts.clone() { db.shadow[T_ACCOUNTS].insert(harness.crypto.hex(key_accounts(row).view_of()), enc_row_accounts(row)) }
+    for row in db.invites.clone() { db.shadow[T_INVITES].insert(harness.crypto.hex(key_invites(row).view_of()), enc_row_invites(row)) }
+    for row in db.device_tokens.clone() { db.shadow[T_DEVICE_TOKENS].insert(harness.crypto.hex(key_device_tokens(row).view_of()), enc_row_device_tokens(row)) }
+    for row in db.router_keys.clone() { db.shadow[T_ROUTER_KEYS].insert(harness.crypto.hex(key_router_keys(row).view_of()), enc_row_router_keys(row)) }
+    for row in db.agents.clone() { db.shadow[T_AGENTS].insert(harness.crypto.hex(key_agents(row).view_of()), enc_row_agents(row)) }
+    for row in db.vms.clone() { db.shadow[T_VMS].insert(harness.crypto.hex(key_vms(row).view_of()), enc_row_vms(row)) }
+    for row in db.vm_events.clone() { db.shadow[T_VM_EVENTS].insert(harness.crypto.hex(key_vm_events(row).view_of()), enc_row_vm_events(row)) }
+    for row in db.snapshots.clone() { db.shadow[T_SNAPSHOTS].insert(harness.crypto.hex(key_snapshots(row).view_of()), enc_row_snapshots(row)) }
+    for row in db.sessions.clone() { db.shadow[T_SESSIONS].insert(harness.crypto.hex(key_sessions(row).view_of()), enc_row_sessions(row)) }
+    for row in db.messages.clone() { db.shadow[T_MESSAGES].insert(harness.crypto.hex(key_messages(row).view_of()), enc_row_messages(row)) }
+    for row in db.runs.clone() { db.shadow[T_RUNS].insert(harness.crypto.hex(key_runs(row).view_of()), enc_row_runs(row)) }
+    for row in db.run_events.clone() { db.shadow[T_RUN_EVENTS].insert(harness.crypto.hex(key_run_events(row).view_of()), enc_row_run_events(row)) }
+    for row in db.tool_calls.clone() { db.shadow[T_TOOL_CALLS].insert(harness.crypto.hex(key_tool_calls(row).view_of()), enc_row_tool_calls(row)) }
+    for row in db.gw_contexts.clone() { db.shadow[T_GW_CONTEXTS].insert(harness.crypto.hex(key_gw_contexts(row).view_of()), enc_row_gw_contexts(row)) }
+    for row in db.gw_log.clone() { db.shadow[T_GW_LOG].insert(harness.crypto.hex(key_gw_log(row).view_of()), enc_row_gw_log(row)) }
+    for row in db.gw_tasks.clone() { db.shadow[T_GW_TASKS].insert(harness.crypto.hex(key_gw_tasks(row).view_of()), enc_row_gw_tasks(row)) }
+    for row in db.gw_outbox.clone() { db.shadow[T_GW_OUTBOX].insert(harness.crypto.hex(key_gw_outbox(row).view_of()), enc_row_gw_outbox(row)) }
+    for row in db.gw_dedupe.clone() { db.shadow[T_GW_DEDUPE].insert(harness.crypto.hex(key_gw_dedupe(row).view_of()), enc_row_gw_dedupe(row)) }
+    for row in db.gw_delivery.clone() { db.shadow[T_GW_DELIVERY].insert(harness.crypto.hex(key_gw_delivery(row).view_of()), enc_row_gw_delivery(row)) }
+    for row in db.gw_audit.clone() { db.shadow[T_GW_AUDIT].insert(harness.crypto.hex(key_gw_audit(row).view_of()), enc_row_gw_audit(row)) }
+    for row in db.conn_requests.clone() { db.shadow[T_CONN_REQUESTS].insert(harness.crypto.hex(key_conn_requests(row).view_of()), enc_row_conn_requests(row)) }
+    for row in db.connections.clone() { db.shadow[T_CONNECTIONS].insert(harness.crypto.hex(key_connections(row).view_of()), enc_row_connections(row)) }
+    for row in db.conn_blocks.clone() { db.shadow[T_CONN_BLOCKS].insert(harness.crypto.hex(key_conn_blocks(row).view_of()), enc_row_conn_blocks(row)) }
+    for row in db.feature_flags.clone() { db.shadow[T_FEATURE_FLAGS].insert(harness.crypto.hex(key_feature_flags(row).view_of()), enc_row_feature_flags(row)) }
+    for row in db.flag_changes.clone() { db.shadow[T_FLAG_CHANGES].insert(harness.crypto.hex(key_flag_changes(row).view_of()), enc_row_flag_changes(row)) }
+    for row in db.config.clone() { db.shadow[T_CONFIG].insert(harness.crypto.hex(key_config(row).view_of()), enc_row_config(row)) }
+    for row in db.model_calls.clone() { db.shadow[T_MODEL_CALLS].insert(harness.crypto.hex(key_model_calls(row).view_of()), enc_row_model_calls(row)) }
+    for row in db.mcp_servers.clone() { db.shadow[T_MCP_SERVERS].insert(harness.crypto.hex(key_mcp_servers(row).view_of()), enc_row_mcp_servers(row)) }
+    for row in db.skill_audits.clone() { db.shadow[T_SKILL_AUDITS].insert(harness.crypto.hex(key_skill_audits(row).view_of()), enc_row_skill_audits(row)) }
+    for row in db.imported_skills.clone() { db.shadow[T_IMPORTED_SKILLS].insert(harness.crypto.hex(key_imported_skills(row).view_of()), enc_row_imported_skills(row)) }
+    for row in db.host_grants.clone() { db.shadow[T_HOST_GRANTS].insert(harness.crypto.hex(key_host_grants(row).view_of()), enc_row_host_grants(row)) }
+    for row in db.loop_states.clone() { db.shadow[T_LOOP_STATES].insert(harness.crypto.hex(key_loop_states(row).view_of()), enc_row_loop_states(row)) }
+}
 /// Open the store at `path` (the bridge creates and migrates a fresh
 /// database, or loads an existing one). A fresh database is seeded with
 /// the day-one flags and persisted before it is handed out. Any failure
@@ -2185,56 +2890,66 @@ pub fn open_db(path: str, now: str) -> Db needs { harness.StoreBridge } fails { 
     db.id_counter = out[2]
     if out[1] == 1 {
         seed_day_one_flags(mut db, now)
-        persist_db(db)?
+        persist_db(mut db)?
     } else if !load_all(mut db) {
         fail std.os.Errno { code: 5 }
+    } else {
+        shadow_rebuild(mut db)
     }
     db
 }
 
-/// Write the whole in-memory state back in one bridge transaction.
-/// No-op for an in-memory Db (store_handle 0, the tests' store).
-pub fn persist_db(db: Db) -> () needs { harness.StoreBridge } fails { std.os.Errno } {
+/// Write the changes since the last successful persist in one
+/// bridge transaction: per table, rows whose encoding differs from
+/// the shadow are put, rows the shadow holds but memory no longer
+/// does are deleted, and unchanged rows are not written at all. The
+/// shadow swaps to the new state only after the commit lands; on
+/// any failure the transaction rolls back and the old shadow
+/// stands, so the next persist replays the same diff. No-op for an
+/// in-memory Db (store_handle 0, the tests' store).
+pub fn persist_db(mut db: Db) -> () needs { harness.StoreBridge } fails { std.os.Errno } {
     if db.store_handle == 0 { return }
+    let next = empty_shadow()
     let st = harness.StoreBridge.store_begin(db.store_handle)
     if st == ST_OK { st = harness.StoreBridge.store_put_counter(db.store_handle, db.id_counter) }
-    if st == ST_OK { st = save_accounts(db) }
-    if st == ST_OK { st = save_invites(db) }
-    if st == ST_OK { st = save_device_tokens(db) }
-    if st == ST_OK { st = save_router_keys(db) }
-    if st == ST_OK { st = save_agents(db) }
-    if st == ST_OK { st = save_vms(db) }
-    if st == ST_OK { st = save_vm_events(db) }
-    if st == ST_OK { st = save_snapshots(db) }
-    if st == ST_OK { st = save_sessions(db) }
-    if st == ST_OK { st = save_messages(db) }
-    if st == ST_OK { st = save_runs(db) }
-    if st == ST_OK { st = save_run_events(db) }
-    if st == ST_OK { st = save_tool_calls(db) }
-    if st == ST_OK { st = save_gw_contexts(db) }
-    if st == ST_OK { st = save_gw_log(db) }
-    if st == ST_OK { st = save_gw_tasks(db) }
-    if st == ST_OK { st = save_gw_outbox(db) }
-    if st == ST_OK { st = save_gw_dedupe(db) }
-    if st == ST_OK { st = save_gw_delivery(db) }
-    if st == ST_OK { st = save_gw_audit(db) }
-    if st == ST_OK { st = save_conn_requests(db) }
-    if st == ST_OK { st = save_connections(db) }
-    if st == ST_OK { st = save_conn_blocks(db) }
-    if st == ST_OK { st = save_feature_flags(db) }
-    if st == ST_OK { st = save_flag_changes(db) }
-    if st == ST_OK { st = save_config(db) }
-    if st == ST_OK { st = save_model_calls(db) }
-    if st == ST_OK { st = save_mcp_servers(db) }
-    if st == ST_OK { st = save_skill_audits(db) }
-    if st == ST_OK { st = save_imported_skills(db) }
-    if st == ST_OK { st = save_host_grants(db) }
-    if st == ST_OK { st = save_loop_states(db) }
+    if st == ST_OK { match diff_accounts(db) { .Some(m) => next[T_ACCOUNTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_invites(db) { .Some(m) => next[T_INVITES] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_device_tokens(db) { .Some(m) => next[T_DEVICE_TOKENS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_router_keys(db) { .Some(m) => next[T_ROUTER_KEYS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_agents(db) { .Some(m) => next[T_AGENTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_vms(db) { .Some(m) => next[T_VMS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_vm_events(db) { .Some(m) => next[T_VM_EVENTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_snapshots(db) { .Some(m) => next[T_SNAPSHOTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_sessions(db) { .Some(m) => next[T_SESSIONS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_messages(db) { .Some(m) => next[T_MESSAGES] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_runs(db) { .Some(m) => next[T_RUNS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_run_events(db) { .Some(m) => next[T_RUN_EVENTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_tool_calls(db) { .Some(m) => next[T_TOOL_CALLS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_gw_contexts(db) { .Some(m) => next[T_GW_CONTEXTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_gw_log(db) { .Some(m) => next[T_GW_LOG] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_gw_tasks(db) { .Some(m) => next[T_GW_TASKS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_gw_outbox(db) { .Some(m) => next[T_GW_OUTBOX] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_gw_dedupe(db) { .Some(m) => next[T_GW_DEDUPE] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_gw_delivery(db) { .Some(m) => next[T_GW_DELIVERY] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_gw_audit(db) { .Some(m) => next[T_GW_AUDIT] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_conn_requests(db) { .Some(m) => next[T_CONN_REQUESTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_connections(db) { .Some(m) => next[T_CONNECTIONS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_conn_blocks(db) { .Some(m) => next[T_CONN_BLOCKS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_feature_flags(db) { .Some(m) => next[T_FEATURE_FLAGS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_flag_changes(db) { .Some(m) => next[T_FLAG_CHANGES] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_config(db) { .Some(m) => next[T_CONFIG] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_model_calls(db) { .Some(m) => next[T_MODEL_CALLS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_mcp_servers(db) { .Some(m) => next[T_MCP_SERVERS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_skill_audits(db) { .Some(m) => next[T_SKILL_AUDITS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_imported_skills(db) { .Some(m) => next[T_IMPORTED_SKILLS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_host_grants(db) { .Some(m) => next[T_HOST_GRANTS] = m, .None => st = -1 } }
+    if st == ST_OK { match diff_loop_states(db) { .Some(m) => next[T_LOOP_STATES] = m, .None => st = -1 } }
     if st == ST_OK { st = harness.StoreBridge.store_commit(db.store_handle) }
     if st != ST_OK {
         st = harness.StoreBridge.store_rollback(db.store_handle)
         fail std.os.Errno { code: 5 }
     }
+    db.shadow = next
 }
 
 /// Close the store connection. Returns the bridge status (ST_OK for an
@@ -2256,8 +2971,8 @@ pub fn backup_db(db: Db, dest: str) -> i32 needs { harness.StoreBridge } {
 /// encoding restricted to the table's key columns, in key order (the
 /// bridge README's store section). Deleting a key that does not exist
 /// is a successful no-op in the bridge. Returns the bridge status.
-/// Nothing calls this yet: GL-03 stage 2 (diff-based persist) is the
-/// consumer; stage 1 only lands the bridge export and this wrapper.
+/// The caller is persist_db's per-table diff, for rows the shadow
+/// holds but memory no longer does.
 pub fn store_delete(db: Db, table: u64, key: [u8]) -> i32 needs { harness.StoreBridge } {
     if db.store_handle == 0 { return -2 }
     harness.StoreBridge.store_delete(db.store_handle, table, key)
@@ -2457,13 +3172,106 @@ test "store persists across close and reopen" {
         assert db.feature_flags.len() == 3
         db.accounts.push(Account { id: "a1", username: "riley", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
         db.id_counter = 7
-        persist_db(db)?
+        persist_db(mut db)?
         assert close_db(db) == ST_OK
         let db2 = open_db(path, now)?
         assert db2.store_handle != 0
         assert db2.accounts.len() == 1
         assert db2.accounts[0].username == "riley"
         assert db2.id_counter == 7
+        assert db2.feature_flags.len() == 3
+        assert close_db(db2) == ST_OK
+    }
+}
+
+test "diff persist updates a changed row on disk" {
+    provide { harness.StoreBridge, harness.crypto.Bridge } {
+        let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
+        let path = ".blood/store-test/harness-${suffix}.db"
+        let now = "2026-12-30T00:00:00Z"
+        let db = open_db(path, now)?
+        db.accounts.push(Account { id: "a1", username: "riley", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
+        persist_db(mut db)?
+        assert close_db(db) == ST_OK
+        // Change the row in memory; the next persist must rewrite
+        // just that row, and the reopened store must show it.
+        let db2 = open_db(path, now)?
+        assert db2.accounts.len() == 1
+        assert db2.accounts[0].username == "riley"
+        // The shadow open_db built must hold the loaded row's exact
+        // encoding: if it differed, every persist would rewrite the
+        // row (correct, but the diff would be theatre).
+        let khex = harness.crypto.hex(key_accounts(db2.accounts[0]).view_of())
+        let .Some(prev_blob) = db2.shadow[T_ACCOUNTS].lookup(khex.clone()) else { fail std.os.Errno { code: 5 } }
+        assert prev_blob == enc_row_accounts(db2.accounts[0])
+        db2.accounts[0].username = "riley-renamed"
+        persist_db(mut db2)?
+        // And the shadow swapped to the new state with the commit.
+        let .Some(after_blob) = db2.shadow[T_ACCOUNTS].lookup(khex) else { fail std.os.Errno { code: 5 } }
+        assert after_blob == enc_row_accounts(db2.accounts[0])
+        assert after_blob != prev_blob
+        assert close_db(db2) == ST_OK
+        let db3 = open_db(path, now)?
+        assert db3.accounts.len() == 1
+        assert db3.accounts[0].username == "riley-renamed"
+        assert close_db(db3) == ST_OK
+    }
+}
+
+test "diff persist deletes a removed row from disk" {
+    provide { harness.StoreBridge, harness.crypto.Bridge } {
+        let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
+        let path = ".blood/store-test/harness-${suffix}.db"
+        let now = "2026-12-30T00:00:00Z"
+        let db = open_db(path, now)?
+        db.accounts.push(Account { id: "a1", username: "riley", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
+        db.accounts.push(Account { id: "a2", username: "other", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
+        db.agents.push(Agent { id: "g1", account_id: "a1", name: "scout", role_prompt: "r", is_host_agent: false, gateway_token_hash: .None, catalog_build_error: .None, created_at: now.clone() })
+        // A composite-key table too: (agent_id, server_name).
+        db.mcp_servers.push(McpServer { agent_id: "g1", server_name: "github", pinned_version: "1", tool_list_hash: "h", enabled_toolsets: "all", state: "ok", credential_secret_ref: .None, credential_rotated_at: .None, updated_at: now.clone() })
+        db.mcp_servers.push(McpServer { agent_id: "g1", server_name: "fs", pinned_version: "1", tool_list_hash: "h", enabled_toolsets: "all", state: "ok", credential_secret_ref: .None, credential_rotated_at: .None, updated_at: now.clone() })
+        persist_db(mut db)?
+        assert close_db(db) == ST_OK
+        // Remove one row from each table in memory; the next persist
+        // must delete exactly those rows from disk.
+        let db2 = open_db(path, now)?
+        assert db2.accounts.len() == 2
+        assert db2.mcp_servers.len() == 2
+        let .Some(ai) = account_idx(db2, "a2") else { fail std.os.Errno { code: 5 } }
+        let _ = try db2.accounts.remove(ai)
+        for i in 0..db2.mcp_servers.len() {
+            if db2.mcp_servers[i].server_name == "fs" { let _ = try db2.mcp_servers.remove(i) }
+        }
+        persist_db(mut db2)?
+        assert close_db(db2) == ST_OK
+        let db3 = open_db(path, now)?
+        assert db3.accounts.len() == 1
+        assert db3.accounts[0].id == "a1"
+        assert db3.mcp_servers.len() == 1
+        assert db3.mcp_servers[0].server_name == "github"
+        assert close_db(db3) == ST_OK
+    }
+}
+
+test "repeated no-change persists keep every row" {
+    provide { harness.StoreBridge, harness.crypto.Bridge } {
+        let suffix = harness.crypto.hex(harness.crypto.random_bytes(8)?)
+        let path = ".blood/store-test/harness-${suffix}.db"
+        let now = "2026-12-30T00:00:00Z"
+        let db = open_db(path, now)?
+        db.accounts.push(Account { id: "a1", username: "riley", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
+        db.invites.push(Invite { id: "i1", code: "hash-of-code", created_at: now.clone(), redeemed_by_account_id: .None, redeemed_at: .None })
+        persist_db(mut db)?
+        // Two more persists with nothing changed: the diff is
+        // empty, and nothing on disk may move.
+        persist_db(mut db)?
+        persist_db(mut db)?
+        assert close_db(db) == ST_OK
+        let db2 = open_db(path, now)?
+        assert db2.accounts.len() == 1
+        assert db2.accounts[0].username == "riley"
+        assert db2.invites.len() == 1
+        assert db2.invites[0].code == "hash-of-code"
         assert db2.feature_flags.len() == 3
         assert close_db(db2) == ST_OK
     }
@@ -2484,7 +3292,7 @@ test "nightly backup runs, verifies, records, skips, and rotates" {
         let core = Core.new(now)
         core.db = open_db(db_path, now)?
         core.db.accounts.push(Account { id: "a1", username: "riley", password_hash: "x", concurrency_limit: 2, in_first_stage: false, created_at: now.clone() })
-        persist_db(core.db)?
+        persist_db(mut core.db)?
         // Copies from earlier nights, planted before the run: 8 and 7
         // days old (past the rotation) and 6 days old (inside it).
         // They go through backup_db itself, so the bridge creates

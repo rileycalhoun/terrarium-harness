@@ -358,6 +358,281 @@ test "delete agent removes it everywhere" {
     }
 }
 
+priv fn signup_with(mut core: Core, invite: str, email: str, password: str) -> (str, str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    seed_invite(mut core, invite, T0)?
+    let resp = call(mut core, "POST", "/accounts", "{\"invite_code\":\"$invite\",\"email\":\"$email\",\"password\":\"$password\"}", "", "")?
+    assert resp.status == 201
+    let acct = resp.body.split("\"account_id\":\"")[1].split("\"")[0].clone()
+    let token = resp.body.split("\"device_token\":\"")[1].split("\"")[0].clone()
+    (acct, token)
+}
+
+/// Two accounts with one agent each: (token_a, agent_a, token_b, agent_b).
+priv fn two_accounts(mut core: Core) -> (str, str, str, str) needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    let (_, token_a) = do_signup(mut core, "a@example.com", "pw")?
+    let (_, token_b) = signup_with(mut core, "inv-2", "b@example.com", "pw")?
+    let agent_a = hire_ok(mut core, token_a.clone(), "ops")?
+    let agent_b = hire_ok(mut core, token_b.clone(), "rex")?
+    (token_a, agent_a, token_b, agent_b)
+}
+
+test "connection requests: list, accept, connections, remove" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .Some("work together"), T0)?
+        let .Some(rid) = req else { assert false }
+        // The receiving user sees the request, with the handle and note.
+        let list = call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_b.clone(), "")?
+        assert list.status == 200
+        assert list.body.contains("\"id\":\"$rid\"")
+        assert list.body.contains("\"from_handle\":\"@a@example.com/ops\"")
+        assert list.body.contains("\"from_name\":\"ops\"")
+        assert list.body.contains("\"note\":\"work together\"")
+        assert list.body.contains("\"expires_at\":\"2027-01-29T10:00:00Z\"")
+        // The sender's own incoming list is empty.
+        let mine = call(mut core, "GET", "/agents/$agent_a/connection-requests", "", token_a.clone(), "")?
+        assert mine.body.contains("\"requests\":[]")
+        // Accept: one tap, the connection comes back.
+        let accepted = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?
+        assert accepted.status == 201
+        assert accepted.body.contains("\"other_handle\":\"@a@example.com/ops\"")
+        assert accepted.body.contains("\"other_name\":\"ops\"")
+        let conn_id = accepted.body.split("\"id\":\"")[1].split("\"")[0].clone()
+        // Both sides list the connection, each seeing the other.
+        let conns_b = call(mut core, "GET", "/agents/$agent_b/connections", "", token_b.clone(), "")?
+        assert conns_b.body.contains("\"id\":\"$conn_id\"")
+        let conns_a = call(mut core, "GET", "/agents/$agent_a/connections", "", token_a.clone(), "")?
+        assert conns_a.body.contains("\"other_handle\":\"@b@example.com/rex\"")
+        // Remove, then removing again is not_found (already gone).
+        let removed = call(mut core, "DELETE", "/agents/$agent_b/connections/$conn_id", "", token_b.clone(), "")?
+        assert removed.status == 200
+        assert removed.body.contains("\"removed\":true")
+        let after = call(mut core, "GET", "/agents/$agent_b/connections", "", token_b.clone(), "")?
+        assert after.body.contains("\"connections\":[]")
+        assert (call(mut core, "DELETE", "/agents/$agent_b/connections/$conn_id", "", token_b.clone(), "")?).status == 404
+    }
+}
+
+test "connection request lists are newest first and paginate by cursor" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token_a) = do_signup(mut core, "a@example.com", "pw")?
+        let (_, token_b) = signup_with(mut core, "inv-2", "b@example.com", "pw")?
+        let agent_b = hire_ok(mut core, token_b.clone(), "rex")?
+        let ids: Vec<str> = []
+        let ta = token_a.clone()
+        let ab = agent_b.clone()
+        for name in ["one", "two", "three"] {
+            let from = hire_ok(mut core, ta, name)?
+            let req = conn_request(mut core, from, ab, .None, T0)?
+            let .Some(rid) = req else { assert false }
+            ids.push(rid)
+        }
+        let list = call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_b.clone(), "")?
+        let i3 = list.body.find(ids[2].clone())?
+        let i2 = list.body.find(ids[1].clone())?
+        let i1 = list.body.find(ids[0].clone())?
+        assert i3 < i2 && i2 < i1
+        // A cursor at the newest row leaves the older two.
+        let page = call(mut core, "GET", "/agents/$agent_b/connection-requests?cursor=${ids[2]}", "", token_b.clone(), "")?
+        assert !page.body.contains(ids[2].clone())
+        assert page.body.contains(ids[1].clone())
+        assert page.body.contains(ids[0].clone())
+    }
+}
+
+test "double accept and decline after accept conflict; decline answers with state" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        let .Some(rid) = req else { assert false }
+        assert (call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?).status == 201
+        let again = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?
+        assert again.status == 409
+        assert again.body.contains("\"code\":\"conflict\"")
+        assert (call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/decline", "", token_b.clone(), "")?).status == 409
+        // A fresh request can be declined; the answer is the row plus state.
+        let max_a = hire_ok(mut core, token_a.clone(), "max")?
+        let tom_b = hire_ok(mut core, token_b.clone(), "tom")?
+        let req2 = conn_request(mut core, max_a, tom_b.clone(), .Some("hi"), T0)?
+        let .Some(rid2) = req2 else { assert false }
+        let declined = call(mut core, "POST", "/agents/$tom_b/connection-requests/$rid2/decline", "", token_b.clone(), "")?
+        assert declined.status == 200
+        assert declined.body.contains("\"from_handle\":\"@a@example.com/max\"")
+        assert declined.body.contains("\"state\":\"declined\"")
+        let list = call(mut core, "GET", "/agents/$tom_b/connection-requests", "", token_b.clone(), "")?
+        assert list.body.contains("\"requests\":[]")
+        assert (call(mut core, "POST", "/agents/$tom_b/connection-requests/$rid2/decline", "", token_b.clone(), "")?).status == 409
+    }
+}
+
+test "block from a request is silent; blocked list and unblock" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        let .Some(rid) = req else { assert false }
+        let blocked = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/block", "", token_b.clone(), "")?
+        assert blocked.status == 200
+        assert blocked.body.contains("\"blocked\":true")
+        // The request itself was left declined; the block is its own record.
+        assert core.db.conn_requests[0].state == "declined"
+        assert core.db.conn_blocks.len() == 1
+        // Safe to call more than once.
+        assert (call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/block", "", token_b.clone(), "")?).status == 200
+        assert core.db.conn_blocks.len() == 1
+        // Silent: a new request from the blocked agent never surfaces.
+        let req2 = conn_request(mut core, agent_a.clone(), agent_b.clone(), .Some("again"), T0)?
+        assert req2 is .None
+        let list = call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_b.clone(), "")?
+        assert list.body.contains("\"requests\":[]")
+        // The blocked list is where unblocking lives.
+        let blocks = call(mut core, "GET", "/agents/$agent_b/blocked", "", token_b.clone(), "")?
+        assert blocks.body.contains("\"other_handle\":\"@a@example.com/ops\"")
+        let block_id = blocks.body.split("\"id\":\"")[1].split("\"")[0].clone()
+        let unblocked = call(mut core, "DELETE", "/agents/$agent_b/blocked/$block_id", "", token_b.clone(), "")?
+        assert unblocked.status == 200
+        assert unblocked.body.contains("\"unblocked\":true")
+        assert (call(mut core, "GET", "/agents/$agent_b/blocked", "", token_b.clone(), "")?).body.contains("\"blocked\":[]")
+        assert (call(mut core, "DELETE", "/agents/$agent_b/blocked/$block_id", "", token_b.clone(), "")?).status == 404
+        // After unblocking, requests reach the list again.
+        let req3 = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        assert req3 is .Some(_)
+        let list2 = call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_b.clone(), "")?
+        assert list2.body.contains("\"from_handle\":\"@a@example.com/ops\"")
+    }
+}
+
+test "block from a connection removes it and blocks" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        let .Some(rid) = req else { assert false }
+        let accepted = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?
+        let conn_id = accepted.body.split("\"id\":\"")[1].split("\"")[0].clone()
+        let blocked = call(mut core, "POST", "/agents/$agent_b/connections/$conn_id/block", "", token_b.clone(), "")?
+        assert blocked.status == 200
+        assert blocked.body.contains("\"blocked\":true")
+        let conns = call(mut core, "GET", "/agents/$agent_b/connections", "", token_b.clone(), "")?
+        assert conns.body.contains("\"connections\":[]")
+        let blocks = call(mut core, "GET", "/agents/$agent_b/blocked", "", token_b.clone(), "")?
+        assert blocks.body.contains("\"other_handle\":\"@a@example.com/ops\"")
+        // The connection is gone, so a repeat block on it is not_found,
+        // while the block itself stands.
+        assert (call(mut core, "POST", "/agents/$agent_b/connections/$conn_id/block", "", token_b.clone(), "")?).status == 404
+        let req2 = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        assert req2 is .None
+    }
+}
+
+test "connection endpoints hide other accounts' agents and resources" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let (_, token_c) = signup_with(mut core, "inv-3", "c@example.com", "pw")?
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        let .Some(rid) = req else { assert false }
+        // Another account's agent in the path is not_found for everyone else.
+        assert (call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_c.clone(), "")?).status == 404
+        assert (call(mut core, "GET", "/agents/$agent_a/connection-requests", "", token_b.clone(), "")?).status == 404
+        // The request is B's to decide: A acting on it under A's own agent
+        // is not_found, and so is a made-up request id under B's agent.
+        assert (call(mut core, "POST", "/agents/$agent_a/connection-requests/$rid/accept", "", token_a.clone(), "")?).status == 404
+        assert (call(mut core, "POST", "/agents/$agent_b/connection-requests/nope/accept", "", token_b.clone(), "")?).status == 404
+        assert (call(mut core, "DELETE", "/agents/$agent_b/connections/nope", "", token_b.clone(), "")?).status == 404
+        assert (call(mut core, "GET", "/agents/$agent_a/blocked", "", token_b.clone(), "")?).status == 404
+        assert (call(mut core, "DELETE", "/agents/$agent_b/blocked/nope", "", token_b.clone(), "")?).status == 404
+        // The request is still pending and B can still accept it.
+        assert (call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?).status == 201
+    }
+}
+
+test "expired connection requests never list and cannot be accepted" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let old = "2026-11-01T10:00:00Z"
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, old)?
+        let .Some(rid) = req else { assert false }
+        let list = call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_b.clone(), "")?
+        assert list.body.contains("\"requests\":[]")
+        assert core.db.conn_requests[0].state == "expired"
+        let accept = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?
+        assert accept.status == 409
+        assert accept.body.contains("\"code\":\"conflict\"")
+    }
+}
+
+test "removing a connection cuts an in-flight cross-account task" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        let .Some(rid) = req else { assert false }
+        let accepted = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?
+        let conn_id = accepted.body.split("\"id\":\"")[1].split("\"")[0].clone()
+        // The gateway token is not exposed over the API; clear its hash
+        // so the test can send as the agent, as the gateway tests do with
+        // the plain token.
+        let .Some(ai) = agent_idx(core.db, agent_a.clone()) else { assert false }
+        core.db.agents[ai].gateway_token_hash = .None
+        let out = gw_send(mut core, "", agent_a.clone(), agent_b.clone(), .None, "m1", "do the thing", .None, T0)?
+        let .Accepted { context_id, task_id, seq } = out else { assert false }
+        let _ = context_id
+        let _ = seq
+        // B removes the connection: the in-flight task is cancelled and
+        // its result says why; new sends are refused.
+        assert (call(mut core, "DELETE", "/agents/$agent_b/connections/$conn_id", "", token_b.clone(), "")?).status == 200
+        let task = gtask_of(core, task_id.clone())
+        assert task.state == "canceled"
+        assert (task.result ?? "").contains("connection was removed")
+        let out2 = gw_send(mut core, "", agent_a.clone(), agent_b.clone(), .None, "m2", "more", .None, T0)?
+        assert out2 is .Rejected { .. }
+    }
+}
+
+test "the flag off empties the connection surface and refuses gateway sends" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (token_a, agent_a, token_b, agent_b) = two_accounts(mut core)?
+        let pip_a = hire_ok(mut core, token_a.clone(), "pip")?
+        let req = conn_request(mut core, agent_a.clone(), agent_b.clone(), .None, T0)?
+        let .Some(rid) = req else { assert false }
+        let accepted = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid/accept", "", token_b.clone(), "")?
+        let conn_id = accepted.body.split("\"id\":\"")[1].split("\"")[0].clone()
+        let req2 = conn_request(mut core, pip_a.clone(), agent_b.clone(), .Some("me too"), T0)?
+        let .Some(rid2) = req2 else { assert false }
+        let .Some(ai) = agent_idx(core.db, agent_a.clone()) else { assert false }
+        core.db.agents[ai].gateway_token_hash = .None
+        set_flag(mut core.db, "cross_account_connections", false, 100, "op", T0)?
+        // Lists read empty; actions are forbidden.
+        assert (call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_b.clone(), "")?).body.contains("\"requests\":[]")
+        assert (call(mut core, "GET", "/agents/$agent_b/connections", "", token_b.clone(), "")?).body.contains("\"connections\":[]")
+        assert (call(mut core, "GET", "/agents/$agent_b/blocked", "", token_b.clone(), "")?).body.contains("\"blocked\":[]")
+        let accept = call(mut core, "POST", "/agents/$agent_b/connection-requests/$rid2/accept", "", token_b.clone(), "")?
+        assert accept.status == 403
+        assert accept.body.contains("\"code\":\"forbidden\"")
+        assert (call(mut core, "DELETE", "/agents/$agent_b/connections/$conn_id", "", token_b.clone(), "")?).status == 403
+        // The gateway refuses new cross-account tasks while it is off.
+        let out = gw_send(mut core, "", agent_a.clone(), agent_b.clone(), .None, "m1", "hi", .None, T0)?
+        assert out is .Rejected { .. }
+        // The flag suspends, it does not remove: everything reappears.
+        set_flag(mut core.db, "cross_account_connections", true, 100, "op", T0)?
+        let list = call(mut core, "GET", "/agents/$agent_b/connection-requests", "", token_b.clone(), "")?
+        assert list.body.contains("\"id\":\"$rid2\"")
+        let conns = call(mut core, "GET", "/agents/$agent_b/connections", "", token_b.clone(), "")?
+        assert conns.body.contains("\"id\":\"$conn_id\"")
+    }
+}
+
+priv fn gtask_of(core: Core, task_id: str) -> GwTask {
+    for t in core.db.gw_tasks { if t.task_id == task_id { return t.clone() } }
+    core.db.gw_tasks[0].clone()
+}
+
 test "flags flip at run start, never mid-run" {
     provide { harness.crypto.Bridge } {
         let core = fresh()?

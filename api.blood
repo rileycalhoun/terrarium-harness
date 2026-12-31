@@ -277,6 +277,15 @@ pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harnes
         if parts.len() == 3 && req.method == "DELETE" { return delete_agent_api(mut core, account, parts[2]) }
         if parts.len() == 4 && parts[3] == "messages" && req.method == "GET" { return list_messages(core, account, parts[2], req) }
         if parts.len() == 4 && parts[3] == "messages" && req.method == "POST" { return send_message(mut core, account, parts[2], req, now)? }
+        if parts.len() == 4 && parts[3] == "connection-requests" && req.method == "GET" { return list_conn_requests(mut core, account, parts[2], req, now) }
+        if parts.len() == 6 && parts[3] == "connection-requests" && parts[5] == "accept" && req.method == "POST" { return accept_conn_request(mut core, account, parts[2], parts[4], now)? }
+        if parts.len() == 6 && parts[3] == "connection-requests" && parts[5] == "decline" && req.method == "POST" { return decline_conn_request(mut core, account, parts[2], parts[4], now) }
+        if parts.len() == 6 && parts[3] == "connection-requests" && parts[5] == "block" && req.method == "POST" { return block_conn_request(mut core, account, parts[2], parts[4], now)? }
+        if parts.len() == 4 && parts[3] == "connections" && req.method == "GET" { return list_connections(core, account, parts[2], req) }
+        if parts.len() == 5 && parts[3] == "connections" && req.method == "DELETE" { return remove_connection_api(mut core, account, parts[2], parts[4], now) }
+        if parts.len() == 6 && parts[3] == "connections" && parts[5] == "block" && req.method == "POST" { return block_connection_api(mut core, account, parts[2], parts[4], now)? }
+        if parts.len() == 4 && parts[3] == "blocked" && req.method == "GET" { return list_blocked(core, account, parts[2], req) }
+        if parts.len() == 5 && parts[3] == "blocked" && req.method == "DELETE" { return unblock_api(mut core, account, parts[2], parts[4]) }
         return err_response(404, "not_found", "not found")
     }
     if parts.len() >= 2 && parts[1] == "runs" {
@@ -363,6 +372,236 @@ priv fn owned_agent(core: Core, account: Account, agent_id: str) -> Option<Agent
     let .Some(gi) = agent_idx(core.db, agent_id) else { return .None }
     if core.db.agents[gi].account_id != account.id { return .None }
     .Some(core.db.agents[gi].clone())
+}
+
+// ---- Connection endpoints (contract amendment, 2026-12-30) ----
+
+/// An agent's public handle: @<account username>/<agent name> (section 17).
+priv fn handle_of(core: Core, agent: Agent) -> str {
+    let username = match account_idx(core.db, agent.account_id.clone()) {
+        .Some(ai) => core.db.accounts[ai].username.clone(),
+        .None => "",
+    }
+    "@$username/${agent.name}"
+}
+
+/// The cross_account_connections flag is the kill switch for the whole
+/// connection surface: lists empty, actions forbidden (amendment).
+priv fn conn_flag_off(core: Core, account: Account) -> bool needs { harness.crypto.Bridge } {
+    !flag_on(core.db, account, "cross_account_connections")
+}
+
+priv struct PageRow {
+    id: str
+    json: str
+}
+
+/// Page a newest-first list of rows in the contract's cursor convention:
+/// 50 per page, next_cursor is the page's last row id.
+priv fn page_json(key: str, rows: Vec<PageRow>, cursor: Option<str>) -> str {
+    let start: u64 = 0
+    if cursor is .Some(cur) {
+        for i in 0..rows.len() { if rows[i].id == cur { start = i + 1 } }
+    }
+    let out = "{\"$key\":["
+    let page_end = if start + 50 < rows.len() { start + 50 } else { rows.len() }
+    for i in start..page_end {
+        if i > start { out.push(",") }
+        out.push(rows[i].json.clone())
+    }
+    out.push("]")
+    if page_end < rows.len() {
+        out.push(",\"next_cursor\":\"${esc(rows[page_end - 1].id)}\"")
+    }
+    out.push("}")
+    out
+}
+
+priv fn request_row_json(core: Core, req: ConnRequest) -> str {
+    let from_name = ""
+    let from_handle = ""
+    if agent_idx(core.db, req.from_agent_id.clone()) is .Some(gi) {
+        let from = core.db.agents[gi].clone()
+        from_name = from.name.clone()
+        from_handle = handle_of(core, from)
+    }
+    let note = match req.note {
+        .Some(n) => "\"${esc(n)}\"",
+        .None => "null",
+    }
+    "{\"id\":\"${esc(req.id)}\",\"from_handle\":\"${esc(from_handle)}\",\"from_name\":\"${esc(from_name)}\",\"note\":$note,\"created_at\":\"${esc(req.created_at)}\",\"expires_at\":\"${esc(req.expires_at)}\"}"
+}
+
+/// The other side of a connection, from the path agent's point of view.
+priv fn other_agent(core: Core, conn: Connection, agent_id: str) -> Option<Agent> {
+    let other_id = if conn.agent_a_id == agent_id { conn.agent_b_id.clone() } else { conn.agent_a_id.clone() }
+    let .Some(gi) = agent_idx(core.db, other_id) else { return .None }
+    .Some(core.db.agents[gi].clone())
+}
+
+priv fn connection_row_json(core: Core, conn: Connection, agent_id: str) -> str {
+    let other_name = ""
+    let other_handle = ""
+    if other_agent(core, conn.clone(), agent_id) is .Some(other) {
+        other_name = other.name.clone()
+        other_handle = handle_of(core, other)
+    }
+    "{\"id\":\"${esc(conn.id)}\",\"other_handle\":\"${esc(other_handle)}\",\"other_name\":\"${esc(other_name)}\",\"created_at\":\"${esc(conn.created_at)}\"}"
+}
+
+priv fn blocked_row_json(core: Core, block: ConnBlock) -> str {
+    let other_name = ""
+    let other_handle = ""
+    if agent_idx(core.db, block.blocked_agent_id.clone()) is .Some(gi) {
+        let other = core.db.agents[gi].clone()
+        other_name = other.name.clone()
+        other_handle = handle_of(core, other)
+    }
+    "{\"id\":\"${esc(block.id)}\",\"other_handle\":\"${esc(other_handle)}\",\"other_name\":\"${esc(other_name)}\",\"created_at\":\"${esc(block.created_at)}\"}"
+}
+
+priv fn list_conn_requests(mut core: Core, account: Account, agent_id: str, req: Request, now: str) -> Response needs { harness.crypto.Bridge } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    let rows: Vec<PageRow> = []
+    if !conn_flag_off(core, account) {
+        expire_requests(mut core, now)
+        let pending: Vec<ConnRequest> = []
+        for r in core.db.conn_requests {
+            if r.to_agent_id == agent.id && r.state == "pending" { pending.push(r.clone()) }
+        }
+        let i = pending.len()
+        while i > 0 {
+            i -= 1
+            let r = pending[i].clone()
+            rows.push(PageRow { id: r.id.clone(), json: request_row_json(core, r) })
+        }
+    }
+    ok_response(200, page_json("requests", rows, query_param(req.query, "cursor")))
+}
+
+/// The pending request named under the path agent, after the flag check
+/// shared by the three request actions. Returns the row index.
+priv fn pending_request_for(mut core: Core, account: Account, agent: Agent, request_id: str, now: str) -> Result<u64, Response> needs { harness.crypto.Bridge } {
+    if conn_flag_off(core, account) { return .Err(err_response(403, "forbidden", "cross-account connections are off")) }
+    expire_requests(mut core, now)
+    let .Some(ri) = conn_request_idx(core.db, request_id) else { return .Err(err_response(404, "not_found", "not found")) }
+    if core.db.conn_requests[ri].to_agent_id != agent.id { return .Err(err_response(404, "not_found", "not found")) }
+    if core.db.conn_requests[ri].state != "pending" { return .Err(err_response(409, "conflict", "that request is no longer pending")) }
+    .Ok(ri)
+}
+
+priv fn accept_conn_request(mut core: Core, account: Account, agent_id: str, request_id: str, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    let ri = match pending_request_for(mut core, account, agent.clone(), request_id.clone(), now) {
+        .Ok(i) => i,
+        .Err(resp) => return resp,
+    }
+    let req_row = core.db.conn_requests[ri].clone()
+    if !conn_accept(mut core, request_id, now)? { return err_response(409, "conflict", "that request is no longer pending") }
+    let .Some(ci) = connection_idx(core.db, req_row.from_agent_id.clone(), agent.id.clone()) else { return err_response(500, "internal", "accept failed") }
+    ok_response(201, connection_row_json(core, core.db.connections[ci].clone(), agent.id.clone()))
+}
+
+priv fn decline_conn_request(mut core: Core, account: Account, agent_id: str, request_id: str, now: str) -> Response needs { harness.crypto.Bridge } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    let ri = match pending_request_for(mut core, account, agent.clone(), request_id.clone(), now) {
+        .Ok(i) => i,
+        .Err(resp) => return resp,
+    }
+    if !conn_decline(mut core, request_id, now) { return err_response(409, "conflict", "that request is no longer pending") }
+    let row = request_row_json(core, core.db.conn_requests[ri].clone())
+    ok_response(200, "${row[0..row.len() - 1]},\"state\":\"declined\"}")
+}
+
+priv fn block_conn_request(mut core: Core, account: Account, agent_id: str, request_id: str, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    if conn_flag_off(core, account) { return err_response(403, "forbidden", "cross-account connections are off") }
+    expire_requests(mut core, now)
+    let .Some(ri) = conn_request_idx(core.db, request_id) else { return err_response(404, "not_found", "not found") }
+    let req_row = core.db.conn_requests[ri].clone()
+    if req_row.to_agent_id != agent.id { return err_response(404, "not_found", "not found") }
+    // The request itself is left declined (the schema has no blocked
+    // state for requests); any live connection between the pair goes too.
+    if req_row.state == "pending" { let _ = conn_decline(mut core, request_id, now) }
+    if connection_idx(core.db, agent.id.clone(), req_row.from_agent_id.clone()) is .Some(_) {
+        conn_remove(mut core, agent.id.clone(), req_row.from_agent_id.clone(), now)
+    }
+    conn_block(mut core, agent.id.clone(), req_row.from_agent_id.clone(), now)?
+    ok_response(200, "{\"blocked\":true}")
+}
+
+priv fn list_connections(core: Core, account: Account, agent_id: str, req: Request) -> Response needs { harness.crypto.Bridge } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    let rows: Vec<PageRow> = []
+    if !conn_flag_off(core, account) {
+        let mine: Vec<Connection> = []
+        for c in core.db.connections {
+            if c.agent_a_id == agent.id || c.agent_b_id == agent.id { mine.push(c.clone()) }
+        }
+        let i = mine.len()
+        let aid = agent.id.clone()
+        while i > 0 {
+            i -= 1
+            let c = mine[i].clone()
+            rows.push(PageRow { id: c.id.clone(), json: connection_row_json(core, c, aid) })
+        }
+    }
+    ok_response(200, page_json("connections", rows, query_param(req.query, "cursor")))
+}
+
+/// The connection named under the path agent: it must exist and involve
+/// that agent, or the answer is not_found (never a cross-account hint).
+priv fn connection_for(core: Core, agent: Agent, connection_id: str) -> Option<Connection> {
+    let .Some(ci) = connection_by_id_idx(core.db, connection_id) else { return .None }
+    let conn = core.db.connections[ci].clone()
+    if conn.agent_a_id != agent.id && conn.agent_b_id != agent.id { return .None }
+    .Some(conn)
+}
+
+priv fn remove_connection_api(mut core: Core, account: Account, agent_id: str, connection_id: str, now: str) -> Response needs { harness.crypto.Bridge } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    if conn_flag_off(core, account) { return err_response(403, "forbidden", "cross-account connections are off") }
+    let .Some(conn) = connection_for(core, agent, connection_id) else { return err_response(404, "not_found", "not found") }
+    conn_remove(mut core, conn.agent_a_id.clone(), conn.agent_b_id.clone(), now)
+    ok_response(200, "{\"removed\":true}")
+}
+
+priv fn block_connection_api(mut core: Core, account: Account, agent_id: str, connection_id: str, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    if conn_flag_off(core, account) { return err_response(403, "forbidden", "cross-account connections are off") }
+    let .Some(conn) = connection_for(core, agent.clone(), connection_id) else { return err_response(404, "not_found", "not found") }
+    let .Some(other) = other_agent(core, conn.clone(), agent.id.clone()) else { return err_response(404, "not_found", "not found") }
+    conn_remove(mut core, conn.agent_a_id.clone(), conn.agent_b_id.clone(), now)
+    conn_block(mut core, agent.id.clone(), other.id.clone(), now)?
+    ok_response(200, "{\"blocked\":true}")
+}
+
+priv fn list_blocked(core: Core, account: Account, agent_id: str, req: Request) -> Response needs { harness.crypto.Bridge } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    let rows: Vec<PageRow> = []
+    if !conn_flag_off(core, account) {
+        let mine: Vec<ConnBlock> = []
+        for b in core.db.conn_blocks {
+            if b.blocking_agent_id == agent.id { mine.push(b.clone()) }
+        }
+        let i = mine.len()
+        while i > 0 {
+            i -= 1
+            let b = mine[i].clone()
+            rows.push(PageRow { id: b.id.clone(), json: blocked_row_json(core, b) })
+        }
+    }
+    ok_response(200, page_json("blocked", rows, query_param(req.query, "cursor")))
+}
+
+priv fn unblock_api(mut core: Core, account: Account, agent_id: str, block_id: str) -> Response needs { harness.crypto.Bridge } {
+    let .Some(agent) = owned_agent(core, account, agent_id) else { return err_response(404, "not_found", "not found") }
+    if conn_flag_off(core, account) { return err_response(403, "forbidden", "cross-account connections are off") }
+    let .Some(bi) = block_by_id_idx(core.db, block_id) else { return err_response(404, "not_found", "not found") }
+    let block = core.db.conn_blocks[bi].clone()
+    if block.blocking_agent_id != agent.id { return err_response(404, "not_found", "not found") }
+    conn_unblock(mut core, block.blocking_agent_id.clone(), block.blocked_agent_id.clone())
+    ok_response(200, "{\"unblocked\":true}")
 }
 
 priv fn list_messages(core: Core, account: Account, agent_id: str, req: Request) -> Response {

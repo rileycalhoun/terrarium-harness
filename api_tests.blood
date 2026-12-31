@@ -148,6 +148,57 @@ test "a send runs to completion and lands in history" {
     }
 }
 
+test "opening the chat clears unread; a later reply sets it again" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.ok([.Delta("hello")]))
+        let _ = send_ok(mut core, token.clone(), agent.clone(), "hi", "k1")?
+        pump_n(mut core, 5)?
+        let row = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row.body.contains("\"unread\":true")
+        // Opening the chat writes the session's read marker.
+        let history = call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?
+        assert history.status == 200
+        let .Some(si) = session_by_agent_idx(core.db, agent.clone()) else { assert false }
+        assert core.db.sessions[si].last_read_at is .Some(_)
+        let row2 = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row2.body.contains("\"unread\":false")
+        // A reply finished after the read sets the signal again. The
+        // shared test clock is fixed, so drive this round by hand at a
+        // later time.
+        let t1 = "2026-12-30T11:00:00Z"
+        core.model.push(CallPlan.ok([.Delta("again")]))
+        let headers: Vec<Header> = [Header { name: "authorization", value: "Bearer $token" }]
+        let sent = handle(mut core, Request { method: "POST", path: "/agents/$agent/messages", query: "", headers: headers, body: "{\"text\":\"more\",\"client_key\":\"k2\"}" }, t1)?
+        assert sent.status == 200
+        for _ in 0..5 { pump(mut core, t1)? }
+        let row3 = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row3.body.contains("\"unread\":true")
+    }
+}
+
+test "needs_you shows after a failure and clears when the user answers" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let agent = hire_ok(mut core, token.clone(), "rex")?
+        core.model.push(CallPlan.fail())
+        core.model.push(CallPlan.fail())
+        let _ = send_ok(mut core, token.clone(), agent.clone(), "go", "k1")?
+        pump_n(mut core, 3)?
+        let row = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row.body.contains("\"needs_you\":true")
+        // Answering in the session clears it (section 34).
+        core.model.push(CallPlan.ok([.Delta("on it")]))
+        let _ = send_ok(mut core, token.clone(), agent.clone(), "do it this way", "k2")?
+        let row2 = call(mut core, "GET", "/agents", "", token.clone(), "")?
+        assert row2.body.contains("\"needs_you\":false")
+        pump_n(mut core, 5)?
+    }
+}
+
 test "idempotent sends and the conflict rule" {
     provide { harness.crypto.Bridge } {
         let core = fresh()?
@@ -348,13 +399,88 @@ test "delete agent removes it everywhere" {
         core.model.push(CallPlan.ok([.Delta("hi")]))
         let _ = send_ok(mut core, token.clone(), agent.clone(), "go", "k1")?
         pump_n(mut core, 5)?
-        assert (call(mut core, "DELETE", "/agents/$agent", "", token.clone(), "")?).status == 200
+        assert (call(mut core, "DELETE", "/agents/$agent", "{\"confirm_name\":\"rex\"}", token.clone(), "")?).status == 200
         assert core.db.agents.is_empty()
         assert core.db.sessions.is_empty()
         assert core.db.messages.is_empty()
         assert core.db.runs.is_empty()
         assert core.db.vms.is_empty()
         assert (call(mut core, "GET", "/agents/$agent/messages", "", token.clone(), "")?).status == 404
+    }
+}
+
+test "password change endpoint: wrong current changes nothing, success revokes the caller" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw-old")?
+        // Missing fields are invalid; no token is unauthorized.
+        assert (call(mut core, "POST", "/accounts/password", "{\"current_password\":\"pw-old\"}", token.clone(), "")?).status == 400
+        assert (call(mut core, "POST", "/accounts/password", "{\"current_password\":\"pw-old\",\"new_password\":\"pw-new\"}", "", "")?).status == 401
+        // Wrong current password: unauthorized, nothing changes, and
+        // the token stays valid (a credential failure, not a session end).
+        let wrong = call(mut core, "POST", "/accounts/password", "{\"current_password\":\"nope\",\"new_password\":\"pw-new\"}", token.clone(), "")?
+        assert wrong.status == 401
+        assert wrong.body.contains("invalid current password")
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "")?).status == 200
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-old\"}", "", "")?).status == 200
+        // Success revokes every token, the caller's included.
+        let ok = call(mut core, "POST", "/accounts/password", "{\"current_password\":\"pw-old\",\"new_password\":\"pw-new\"}", token.clone(), "")?
+        assert ok.status == 200
+        assert ok.body.contains("\"password_changed\":true")
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "")?).status == 401
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-old\"}", "", "")?).status == 401
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw-new\"}", "", "")?).status == 200
+    }
+}
+
+test "account deletion endpoint: safeguard failures delete nothing, success cascades" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token) = do_signup(mut core, "a@example.com", "pw")?
+        let _ = hire_ok(mut core, token.clone(), "rex")?
+        // Wrong password: unauthorized, nothing deleted.
+        let wrong_pw = call(mut core, "DELETE", "/accounts/me", "{\"password\":\"nope\",\"account_name\":\"a@example.com\"}", token.clone(), "")?
+        assert wrong_pw.status == 401
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "")?).status == 200
+        // Wrong typed name: invalid, nothing deleted.
+        let wrong_name = call(mut core, "DELETE", "/accounts/me", "{\"password\":\"pw\",\"account_name\":\"other@example.com\"}", token.clone(), "")?
+        assert wrong_name.status == 400
+        assert wrong_name.body.contains("account name does not match")
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "")?).status == 200
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw\"}", "", "")?).status == 200
+        // Success: the account, its agents, and its tokens are gone.
+        let ok = call(mut core, "DELETE", "/accounts/me", "{\"password\":\"pw\",\"account_name\":\"a@example.com\"}", token.clone(), "")?
+        assert ok.status == 200
+        assert ok.body.contains("\"deleted\":true")
+        assert core.db.accounts.is_empty()
+        assert core.db.agents.is_empty()
+        assert core.db.device_tokens.is_empty()
+        assert (call(mut core, "GET", "/agents", "", token.clone(), "")?).status == 401
+        assert (call(mut core, "POST", "/accounts/login", "{\"email\":\"a@example.com\",\"password\":\"pw\"}", "", "")?).status == 401
+    }
+}
+
+test "agent deletion needs the typed name" {
+    provide { harness.crypto.Bridge } {
+        let core = fresh()?
+        let (_, token_a) = do_signup(mut core, "a@example.com", "pw")?
+        seed_invite(mut core, "inv-2", T0)?
+        let resp_b = call(mut core, "POST", "/accounts", "{\"invite_code\":\"inv-2\",\"email\":\"b@example.com\",\"password\":\"pw\"}", "", "")?
+        let token_b = resp_b.body.split("\"device_token\":\"")[1].split("\"")[0].clone()
+        let agent = hire_ok(mut core, token_a.clone(), "rex")?
+        // Missing and wrong names delete nothing.
+        assert (call(mut core, "DELETE", "/agents/$agent", "", token_a.clone(), "")?).status == 400
+        let wrong = call(mut core, "DELETE", "/agents/$agent", "{\"confirm_name\":\"max\"}", token_a.clone(), "")?
+        assert wrong.status == 400
+        assert wrong.body.contains("type the agent's name to confirm")
+        assert core.db.agents.len() == 1
+        // A foreign agent is not_found whatever name is supplied:
+        // ownership resolves before the name check runs.
+        assert (call(mut core, "DELETE", "/agents/$agent", "{\"confirm_name\":\"rex\"}", token_b.clone(), "")?).status == 404
+        assert core.db.agents.len() == 1
+        // The right name deletes.
+        assert (call(mut core, "DELETE", "/agents/$agent", "{\"confirm_name\":\"rex\"}", token_a.clone(), "")?).status == 200
+        assert core.db.agents.is_empty()
     }
 }
 

@@ -92,8 +92,12 @@ from static column definitions that mirror `migrations/0001_init.sql`
 cargo test compares them against the migration itself, column for
 column and key for key), and every value travels as a bound parameter.
 Sixteen exports in total: four crypto, twelve store. There is no
-extension-loading surface anywhere: rusqlite is built without the
-`load_extension` feature and no export can load one.
+extension-loading surface reachable from the bridge: rusqlite is
+built without the `load_extension` feature and no export can load
+one. (The bundled amalgamation is compiled with the capability
+present at the C level, libsqlite3-sys's default; it stays
+unreachable because the feature is off, no export exposes it, and
+no SQL text crosses the FFI.)
 
 | Export | Meaning | Statuses beyond the shared set |
 |---|---|---|

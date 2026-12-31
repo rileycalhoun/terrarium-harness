@@ -49,3 +49,17 @@ blood build
 
 Run it locally with `PORT=8080 TERRARIUM_INVITE=<code> ./harness` after a
 build. Nothing here deploys anywhere yet.
+
+## Working in this repo
+
+All changes land through pull requests; `main` is protected and merges
+come only through PRs. CI (`.github/workflows/ci.yml`) runs the full
+verification above on every PR and is a required check. CI installs the
+Blood toolchain pinned in this repo's `blood-version` file from the
+upstream Blood project's release archive (anomalyco/blood), verified
+against the SHA-256 sums published in the same release. The daily
+toolchain watch moves that pin only after a new version passes
+verification against the Oxide tests and this repo's tests; CI follows
+the pin. In CI the lint step fails only on error-severity findings; the
+advisory backlog (warnings and advice, currently zero errors) is
+reported in the step log.

@@ -362,8 +362,7 @@ pub fn pump(mut core: Core, now: str) needs { std.sys.Random } fails { std.os.Er
     // Deferred coalescing lands one step after a run finished, so a live
     // stream always sees the terminal event in stored form first. The
     // final message row was written at finish time, before any drop.
-    let due = core.coalesce_soon.clone()
-    core.coalesce_soon.clear()
+    let due = std.mem.take(mut core.coalesce_soon)
     for rid in due { coalesce(mut core.db, rid) }
     // Boots.
     let booting_ids: Vec<str> = []

@@ -61,6 +61,7 @@ pub fn ModelStub.take(mut m: ModelStub) -> CallPlan {
 /// completes in the same step that starts it); fail_boot makes boots fail
 /// until cleared. The records and state machine are the core's (store.blood);
 /// this struct only decides outcomes, which is the part Firecracker owns.
+@derive(Copy)
 pub struct VmStub {
     pub boot_delay: u64
     pub fail_boot: bool

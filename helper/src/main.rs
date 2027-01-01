@@ -282,7 +282,13 @@ fn setup(args: &[String]) {
     // file in the VM's directory (never the helper's pipes). The
     // shape is the checklist run's, minus the config file: the
     // driver configures the VM through the API, so Firecracker
-    // gets only its API socket path and id.
+    // gets only its API socket path, plus a log path inside the
+    // chroot so the daemon's own errors land in a file (a
+    // daemonized child's streams otherwise go nowhere, which is
+    // how the duplicate-argument failure in the second proof run
+    // hid). The jailer passes the VM's id itself; Firecracker
+    // must not be given a second --id, which it rejects outright
+    // (also found in the second proof run).
     clear_write_dest(&lay.jailer_log);
     let log = fs::File::create(&lay.jailer_log)
         .unwrap_or_else(|e| fail(1, &format!("cannot open jailer log: {e}")));
@@ -306,8 +312,8 @@ fn setup(args: &[String]) {
             "--",
             "--api-sock",
             "/firecracker.socket",
-            "--id",
-            agent_id,
+            "--log-path",
+            "/firecracker.log",
         ])
         .env_clear()
         .stdin(Stdio::null())

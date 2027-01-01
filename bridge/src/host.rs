@@ -524,6 +524,71 @@ mod tests {
     }
 
     #[test]
+    fn unix_http_put_with_body_roundtrip() {
+        // The driver's configuration calls are PUTs with JSON
+        // bodies; the GET roundtrip above does not exercise the
+        // body path. The fake server echoes what it received so
+        // the test can pin the request shape as well.
+        let dir = std::env::temp_dir().join(format!("tb-test-put-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind test socket");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            // Read the head, then exactly content-length bytes.
+            let mut head_end = None;
+            while head_end.is_none() {
+                let n = stream.read(&mut buf).expect("read head");
+                req.extend_from_slice(&buf[..n]);
+                head_end = req.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+            }
+            let head = String::from_utf8_lossy(&req[..head_end.unwrap()]).to_string();
+            let want: usize = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                .and_then(|v| v.parse().ok())
+                .expect("content-length present");
+            while req.len() - head_end.unwrap() < want {
+                let n = stream.read(&mut buf).expect("read body");
+                if n == 0 { break; }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let body = &req[head_end.unwrap()..head_end.unwrap() + want];
+            assert!(head.starts_with("PUT /boot-source HTTP/1.1"), "head: {head}");
+            assert_eq!(body, b"{\"kernel_image_path\":\"/kernel\"}");
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+                .expect("write response");
+        });
+        let body = b"{\"kernel_image_path\":\"/kernel\"}";
+        let mut status_out = [0u8; 8];
+        let mut out = vec![0u8; 4096];
+        let mut out_w: u64 = 0;
+        let status = tb_unix_http(
+            sock.to_str().unwrap().as_ptr(),
+            sock.to_str().unwrap().len(),
+            b"PUT".as_ptr(),
+            3,
+            b"/boot-source".as_ptr(),
+            12,
+            body.as_ptr(),
+            body.len(),
+            status_out.as_mut_ptr(),
+            status_out.len(),
+            out.as_mut_ptr(),
+            4096,
+            &mut out_w,
+            1,
+        );
+        assert_eq!(status, TB_OK);
+        assert_eq!(i64::from_le_bytes(status_out), 204);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unix_http_missing_socket_is_conn() {
         let mut status_out = [0u8; 8];
         let mut out = vec![0u8; 64];

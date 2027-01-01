@@ -257,7 +257,7 @@ pub fn events_body(core: Core, run: Run, after: u64) -> str {
 
 /// Handle one request. The version gate comes first (the block is total,
 /// login included), then the request-size cap, then routing and auth.
-pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
+pub fn handle(mut core: Core, req: Request, now: str) -> Response needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     if config_get(core.db, "min_app_version") is .Some(min) {
         let v = header(req, "x-app-version") ?? "0"
         if version_below(v, min) {
@@ -422,7 +422,7 @@ priv fn hire(mut core: Core, account: Account, req: Request, now: str) -> Respon
     ok_response(201, agent_row_json(core, core.db.agents[gi].clone(), now))
 }
 
-priv fn delete_agent_api(mut core: Core, account: Account, agent_id: str, req: Request) -> Response {
+priv fn delete_agent_api(mut core: Core, account: Account, agent_id: str, req: Request) -> Response needs { harness.HostBridge } {
     let .Some(gi) = agent_idx(core.db, agent_id) else { return err_response(404, "not_found", "not found") }
     if core.db.agents[gi].account_id != account.id { return err_response(404, "not_found", "not found") }
     // Section 36's safeguard, restored by the 2026-12-30 amendment:
@@ -432,6 +432,9 @@ priv fn delete_agent_api(mut core: Core, account: Account, agent_id: str, req: R
     if body.confirm_name != core.db.agents[gi].name {
         return err_response(400, "invalid", "type the agent's name to confirm")
     }
+    // The VM goes with the agent (section 14: delete really deletes):
+    // the driver tears the host side down before the records go.
+    driver_teardown(mut core, agent_id)
     delete_agent(mut core.db, agent_id)
     ok_response(200, "{}")
 }
@@ -732,7 +735,7 @@ priv fn dismiss_needs_you(mut core: Core, agent_id: str, now: str) {
     core.db.sessions[si].needs_you_dismissed_at = .Some(now.clone())
 }
 
-priv fn send_message(mut core: Core, account: Account, agent_id: str, req: Request, now: str) -> Response needs { harness.crypto.Bridge } fails { std.os.Errno } {
+priv fn send_message(mut core: Core, account: Account, agent_id: str, req: Request, now: str) -> Response needs { harness.crypto.Bridge, harness.HostBridge } fails { std.os.Errno } {
     let .Some(agent) = owned_agent(core, account, agent_id.clone()) else { return err_response(404, "not_found", "not found") }
     let _ = agent
     if maintenance_on(core.db) { return err_response(503, "maintenance", "maintenance is on: new runs are paused, history is still readable") }

@@ -114,7 +114,7 @@ priv fn events_run_id(req: Request) -> Option<str> {
 /// Hold an events stream open: flush stored events as the engine emits
 /// them, heartbeat every 15 seconds, close after the terminal event has
 /// been flushed (contract: heartbeat and replay rules, section 11).
-priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: str, first: Response) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge } {
+priv fn stream_events(mut core: Core, client: std.os.Fd, req: Request, run_id: str, first: Response) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge, harness.HostBridge } {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     let _ = try std.sys.Net.send(client, std.bytes.of_str(head))
     if !first.body.is_empty() { let _ = try std.sys.Net.send(client, std.bytes.of_str(first.body)) }
@@ -160,7 +160,7 @@ priv fn commit_persist(mut core: Core) -> bool needs { std.sys.Stdio, harness.St
 }
 
 /// Answer one connection, then close it.
-priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge } {
+priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge, harness.HostBridge } {
     defer std.sys.Net.close_quiet(move client)
     let req = read_request(client) catch { _ => return }
     let .Some(request) = req else { return }
@@ -203,7 +203,7 @@ priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net,
 /// time. main supplies the bits from TERRARIUM_BIND, defaulting to
 /// localhost; the Kane deployment sets Kane's tailnet address so the
 /// service answers only on the tailnet interface.
-pub fn serve(mut core: Core, bind_bits: u32, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge } fails { std.sys.IoError } {
+pub fn serve(mut core: Core, bind_bits: u32, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge, harness.HostBridge } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind_bits), port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     for _ in 0..std.u64.MAX {

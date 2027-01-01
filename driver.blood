@@ -1,0 +1,360 @@
+namespace harness
+
+// The VM driver: the harness side of the Firecracker VM layer (design
+// section 04), replacing VmStub's outcome decisions with real
+// operations. Two transports, both through the Rust bridge
+// (bridge/src/host.rs): a host command runner, which invokes the
+// narrow host-side helper Riley decided on (2026-12-31) for the
+// jailer's privileged setup, and an HTTP client over the Firecracker
+// API Unix socket, which configures and starts each VM.
+//
+// Modes. The real driver (VmDriver.real) is what main constructs when
+// TERRARIUM_VM_ROOT is set. The scripted driver (VmDriver.scripted)
+// reproduces the old stub's boot outcomes exactly and exists only so
+// engine tests can script boot delay and failure; Core.new uses it,
+// and no production path selects it implicitly: main replaces it
+// whenever the VM root is configured, and prints the mode at startup.
+// Snapshot, suspend, and resume are V3 in the VM layer plan
+// (~/workspace/terrarium/vm-layer-scoping.md) and are not decided
+// here; the core does not call them yet.
+
+extern service HostBridge {
+    fn run_command(args: [u8], mut code_out: [u8], mut stdout: [u8], mut stdout_written: [u64], mut stderr: [u8], mut stderr_written: [u64], timeout_ms: u64) -> i32 = "tb_run_command"
+    fn unix_http(socket: [u8], method: [u8], path: [u8], body: [u8], mut status_out: [u8], mut out: [u8], mut out_written: [u64]) -> i32 = "tb_unix_http"
+}
+
+const TB_OK: i32 = 0
+const TB_ERR_CONN: i32 = -10
+const TB_ERR_TIMEOUT: i32 = -11
+/// The bound on one helper call. Setup does real work (the root
+/// copy), so the bound is generous; its purpose is that a wedged
+/// helper fails the boot instead of wedging the serial pump.
+const HELPER_TIMEOUT_MS: u64 = 120000
+/// How many pump polls a real boot gets before it is failed as timed
+/// out. A poll happens once per server pump; measured jailer boots on
+/// terrarium-01 are far inside this.
+const BOOT_POLLS: u64 = 300
+
+pub struct VmDriver {
+    pub real: bool
+    pub vm_root: str
+    pub helper_path: str
+    pub image_dir: str
+    /// Scripted mode only: boot delay in pump ticks, boot failure.
+    pub boot_delay: u64
+    pub fail_boot: bool
+}
+
+pub fn VmDriver.scripted() -> VmDriver {
+    VmDriver { real: false, vm_root: "", helper_path: "", image_dir: "", boot_delay: 0, fail_boot: false }
+}
+
+pub fn VmDriver.real(vm_root: str, helper_path: str, image_dir: str) -> VmDriver {
+    VmDriver { real: true, vm_root: vm_root.clone(), helper_path: helper_path.clone(), image_dir: image_dir.clone(), boot_delay: 0, fail_boot: false }
+}
+
+/// The per-VM host paths the driver owns (section 04's per-VM host
+/// state). Paths the chrooted Firecracker sees are rooted at the
+/// chroot: the kernel at /kernel, the root copy at /rootfs.ext4, the
+/// workspace disk bind-mounted by the helper at /workspace.ext4, the
+/// vsock UDS at /vsock.sock; the socket and UDS host paths below are
+/// where those appear on the host.
+pub struct VmPaths {
+    pub dir: str
+    pub chroot: str
+    pub socket: str
+    pub tap: str
+    pub workspace_disk: str
+    pub root_disk: str
+    pub vsock_uds: str
+    pub guest_cid: u64
+}
+
+pub fn vm_paths(driver: VmDriver, agent_id: str) -> VmPaths needs { harness.crypto.Bridge } {
+    let dir = "${driver.vm_root}/${agent_id}"
+    let chroot = "${dir}/chroot"
+    VmPaths {
+        dir: dir.clone(),
+        chroot: chroot.clone(),
+        socket: "${chroot}/firecracker.socket",
+        tap: "tap-${agent_id[0..8]}",
+        workspace_disk: "${dir}/workspace.ext4",
+        root_disk: "${chroot}/rootfs.ext4",
+        vsock_uds: "${chroot}/vsock.sock",
+        guest_cid: guest_cid(agent_id),
+    }
+}
+
+/// A stable vsock CID per agent (>= 3; 0, 1, 2 are reserved),
+/// derived from the bridge's BLAKE3 of the agent ID, so the
+/// collision class of a weak checksum (an ID and its anagrams
+/// mapping together) does not exist here.
+pub fn guest_cid(agent_id: str) -> u64 needs { harness.crypto.Bridge } {
+    3 + (hash_prefix_u64(agent_id, 0) % 60000)
+}
+
+/// A per-agent guest MAC from the same hash, so no two VMs share
+/// one (on separate taps a shared MAC would be inert, but the
+/// driver derives per-agent values everywhere else too).
+pub fn guest_mac(agent_id: str) -> str needs { harness.crypto.Bridge } {
+    let h = harness.crypto.hash_hex(std.bytes.of_str(agent_id))
+    "aa:fc:00:00:${h[8..10]}:${h[10..12]}"
+}
+
+/// The first eight hex digits of the agent ID's BLAKE3 (offset by
+/// `skip` digits) as a number.
+priv fn hash_prefix_u64(agent_id: str, skip: u64) -> u64 needs { harness.crypto.Bridge } {
+    let h = std.bytes.of_str(harness.crypto.hash_hex(std.bytes.of_str(agent_id)))
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        let b = h[skip + i]
+        let digit = if b >= 48 && b <= 57 { b.to_u64() - 48 } else if b >= 97 && b <= 102 { b.to_u64() - 87 } else { 0 }
+        v = (v << 4) | digit
+        i += 1
+    }
+    v
+}
+
+/// Encode an argument list for the bridge's command runner: u32 LE
+/// count, then per argument a u32 LE length and its UTF-8 bytes.
+pub fn encode_args(args: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32le(mut out, args.len().to_u32())
+    for a in args {
+        let bytes = std.bytes.of_str(a)
+        push_u32le(mut out, bytes.len().to_u32())
+        for b in bytes { out.push(b) }
+    }
+    out
+}
+
+priv fn push_u32le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+pub struct CommandResult {
+    pub status: i32
+    pub code: i64
+    pub signal: i64
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Run a host command through the bridge. A nonzero status is a
+/// bridge-level failure (spawn failure, ceiling); the command's own
+/// exit is in code/signal.
+pub fn run_command(args: Vec<str>) -> CommandResult needs { harness.HostBridge } {
+    let blob = encode_args(args)
+    let code_out: Vec<u8> = []
+    for _ in 0..16 { code_out.push(0) }
+    // Capture buffers at the bridge's 1 MiB ceiling: a helper that
+    // writes more than a smaller buffer would fail the call with a
+    // buffer error and lose its own error text, which is the text
+    // the boot failure reason is built from.
+    let out_buf: Vec<u8> = []
+    for _ in 0..1048576 { out_buf.push(0) }
+    let err_buf: Vec<u8> = []
+    for _ in 0..1048576 { err_buf.push(0) }
+    let out_written: Vec<u64> = [0]
+    let err_written: Vec<u64> = [0]
+    let status = HostBridge.run_command(blob.view_of(), mut code_out.view_of_mut(), mut out_buf.view_of_mut(), mut out_written.view_of_mut(), mut err_buf.view_of_mut(), mut err_written.view_of_mut(), HELPER_TIMEOUT_MS)
+    if status != TB_OK {
+        return CommandResult { status: status, code: -1, signal: 0, stdout: "", stderr: "" }
+    }
+    let code = read_i64le(code_out.view_of(), 0)
+    let signal = read_i64le(code_out.view_of(), 8)
+    CommandResult {
+        status: status,
+        code: code,
+        signal: signal,
+        stdout: text_prefix(out_buf.view_of(), out_written[0], 1048576),
+        stderr: text_prefix(err_buf.view_of(), err_written[0], 1048576),
+    }
+}
+
+priv fn read_i64le(bytes: [u8], at: u64) -> i64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v |= bytes[at + i].to_u64() << (i * 8)
+        i += 1
+    }
+    v.to_i64()
+}
+
+/// The first `written` bytes of a capture buffer as text (lossy at a
+/// non-UTF-8 edge never matters for the helper's own output; command
+/// output for the model never travels this path, it uses the vsock
+/// protocol's base64).
+priv fn text_prefix(bytes: [u8], written: u64, cap: u64) -> str {
+    let n = if written > cap { cap } else { written }
+    std.text.from_utf8_slice(bytes[0..n]) catch { _ => "" }
+}
+
+pub struct ApiResult {
+    pub status: i32
+    pub http: i64
+    pub body: str
+}
+
+/// One Firecracker API call over its Unix socket.
+pub fn api_call(socket: str, method: str, path: str, body: str) -> ApiResult needs { harness.HostBridge } {
+    let status_out: Vec<u8> = []
+    for _ in 0..8 { status_out.push(0) }
+    let out_buf: Vec<u8> = []
+    for _ in 0..65536 { out_buf.push(0) }
+    let out_written: Vec<u64> = [0]
+    let status = HostBridge.unix_http(std.bytes.of_str(socket), std.bytes.of_str(method), std.bytes.of_str(path), std.bytes.of_str(body), mut status_out.view_of_mut(), mut out_buf.view_of_mut(), mut out_written.view_of_mut())
+    if status != TB_OK {
+        return ApiResult { status: status, http: 0, body: "" }
+    }
+    ApiResult { status: status, http: read_i64le(status_out.view_of(), 0), body: text_prefix(out_buf.view_of(), out_written[0], 65536) }
+}
+
+/// What a boot attempt decided at its start. Pending means the boot
+/// is in the core's booting map and the pump polls it.
+pub enum BootBegin {
+    Done
+    Failed(str)
+    Pending
+}
+
+/// Begin a boot for an agent whose VM record exists. Scripted mode
+/// reproduces the stub: delay 0 settles now, otherwise the boot lands
+/// through the booting map's countdown. Real mode fills the VM
+/// record's host paths, asks the helper to set the VM up, configures
+/// Firecracker over its API socket, starts the instance, and leaves
+/// the outcome to polling (driver_poll_boot).
+pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: str) -> BootBegin needs { harness.HostBridge, harness.crypto.Bridge } {
+    if !core.vm.real {
+        if core.vm.boot_delay == 0 {
+            if core.vm.fail_boot { return .Failed("boot failed") }
+            return .Done
+        }
+        core.booting.insert(agent_id.clone(), BootRt { ticks_left: core.vm.boot_delay, will_fail: core.vm.fail_boot, from_state: from_state.clone(), socket_path: "", polls_left: 0 })
+        return .Pending
+    }
+    let driver = core.vm.clone()
+    let paths = vm_paths(driver.clone(), agent_id.clone())
+    let .Some(vi) = vm_idx(core.db, agent_id.clone()) else { return .Failed("vm record missing") }
+    core.db.vms[vi].socket_path = .Some(paths.socket.clone())
+    core.db.vms[vi].chroot_path = .Some(paths.chroot.clone())
+    core.db.vms[vi].tap_name = .Some(paths.tap.clone())
+    core.db.vms[vi].workspace_disk_path = .Some(paths.workspace_disk.clone())
+    core.db.vms[vi].root_disk_path = .Some(paths.root_disk.clone())
+    core.db.vms[vi].updated_at = now.clone()
+    // The helper performs the privileged setup: the VM's directory
+    // and chroot, the root copy and kernel placed inside it, the
+    // workspace disk created and bind-mounted in, the tap device,
+    // and the jailer launched so the API socket stands. The
+    // helper's contract is that a successful setup returns only
+    // once that socket is accepting connections (the driver's first
+    // configuration call treats a missing socket as a failure,
+    // unlike boot polling, which treats it as pending), and that
+    // anything it launches does not inherit its output pipes, so
+    // the command's completion is the helper's own exit.
+    let setup = run_command([driver.helper_path.clone(), "setup", agent_id.clone(), paths.chroot.clone(), paths.tap.clone(), driver.image_dir.clone(), paths.workspace_disk.clone(), paths.root_disk.clone()])
+    if setup.status == TB_ERR_TIMEOUT {
+        return .Failed("vm setup timed out")
+    }
+    if setup.status != TB_OK || setup.code != 0 {
+        return .Failed("vm setup failed: ${trim_reason(setup.stderr.clone())}")
+    }
+    // Configure, then start. Any refusal fails the boot with the step
+    // named; a half-configured VM is torn down by the next reconcile.
+    let steps: Vec<(str, str, str)> = [
+        ("PUT", "/boot-source", "{\"kernel_image_path\":\"/kernel\",\"boot_args\":\"console=ttyS0 reboot=k panic=1\"}"),
+        ("PUT", "/drives/rootfs", "{\"drive_id\":\"rootfs\",\"path_on_host\":\"/rootfs.ext4\",\"is_root_device\":true,\"is_read_only\":false}"),
+        ("PUT", "/drives/workspace", "{\"drive_id\":\"workspace\",\"path_on_host\":\"/workspace.ext4\",\"is_root_device\":false,\"is_read_only\":false}"),
+        ("PUT", "/machine-config", "{\"vcpu_count\":2,\"mem_size_mib\":2048}"),
+        ("PUT", "/network-interfaces/eth0", "{\"iface_id\":\"eth0\",\"host_dev_name\":\"${paths.tap}\",\"guest_mac\":\"${guest_mac(agent_id.clone())}\"}"),
+        ("PUT", "/vsock", "{\"guest_cid\":${paths.guest_cid},\"uds_path\":\"/vsock.sock\"}"),
+        ("PUT", "/actions", "{\"action_type\":\"InstanceStart\"}"),
+    ]
+    for (method, path, body) in steps {
+        let r = api_call(paths.socket.clone(), method, path, body)
+        if r.status != TB_OK {
+            return .Failed("firecracker config failed at ${path}")
+        }
+        if r.http >= 300 {
+            return .Failed("firecracker config rejected at ${path}: ${r.http}")
+        }
+    }
+    core.booting.insert(agent_id.clone(), BootRt { ticks_left: 0, will_fail: false, from_state: from_state.clone(), socket_path: paths.socket.clone(), polls_left: BOOT_POLLS })
+    .Pending
+}
+
+/// Poll an in-flight real boot. Running is Firecracker's own word
+/// from GET /vm; a socket that is not there yet is pending, not a
+/// failure.
+pub enum BootPoll {
+    Pending
+    Running
+    Failed(str)
+}
+
+pub fn driver_poll_boot(socket_path: str) -> BootPoll needs { harness.HostBridge } {
+    let r = api_call(socket_path, "GET", "/vm", "")
+    if r.status == TB_ERR_CONN { return .Pending }
+    if r.status != TB_OK { return .Failed("firecracker api unreachable during boot") }
+    if r.http == 200 && r.body.contains("\"Running\"") { return .Running }
+    if r.http >= 500 { return .Failed("firecracker api error during boot: ${r.http}") }
+    .Pending
+}
+
+/// Tear a VM down through the helper (stop the process, remove the
+/// chroot, the tap, and the disks). Best-effort by design: the caller
+/// is deleting the agent either way, and an orphan left behind is
+/// reconciled at the next harness start. Scripted mode has nothing
+/// outside the process to tear down.
+pub fn driver_teardown(mut core: Core, agent_id: str) needs { harness.HostBridge } {
+    if !core.vm.real { return }
+    let .Some(vi) = vm_idx(core.db, agent_id.clone()) else { return }
+    let chroot = match core.db.vms[vi].chroot_path { .Some(c) => c.clone(), .None => return }
+    let tap = match core.db.vms[vi].tap_name { .Some(t) => t.clone(), .None => "" }
+    let _ = run_command([core.vm.helper_path.clone(), "teardown", agent_id.clone(), chroot, tap])
+}
+
+/// Startup reconciliation for the VM layer (section 04): a VM record
+/// that says running whose process does not answer is marked failed,
+/// and a VM directory on the host with no record is an orphan the
+/// helper tears down, never silently ignored and never adopted
+/// without a record. Real mode only; called from main after the
+/// store opens.
+pub fn driver_reconcile(mut core: Core, now: str) needs { harness.HostBridge, harness.crypto.Bridge, std.sys.Fs } fails { std.os.Errno } {
+    if !core.vm.real { return }
+    let agent_ids: Vec<str> = []
+    for v in core.db.vms { agent_ids.push(v.agent_id.clone()) }
+    for agent_id in agent_ids {
+        let .Some(vi) = vm_idx(core.db, agent_id.clone()) else { continue }
+        if core.db.vms[vi].state != "running" { continue }
+        let .Some(socket) = core.db.vms[vi].socket_path.clone() else { continue }
+        let r = api_call(socket, "GET", "/vm", "")
+        if r.status == TB_OK && r.http == 200 && r.body.contains("\"Running\"") { continue }
+        core.db.vms[vi].state = "failed"
+        core.db.vms[vi].failure_reason = .Some("process gone at harness restart")
+        core.db.vms[vi].updated_at = now.clone()
+        vm_event(mut core.db, agent_id.clone(), "failed", .Some("process gone at harness restart"), now.clone())?
+    }
+    // Orphan directories: a directory under the VM root whose name is
+    // no VM record's agent.
+    let entries = match (try std.sys.Fs.list(core.vm.vm_root.clone())) { .Ok(es) => es, .Err(_) => return }
+    for e in entries {
+        let is_dir = match e.kind { .Dir => true, _ => false }
+        if !is_dir { continue }
+        let name = e.name.clone()
+        if vm_idx(core.db, name.clone()) is .Some(_) { continue }
+        let paths = vm_paths(core.vm.clone(), name.clone())
+        let _ = run_command([core.vm.helper_path.clone(), "teardown", name, paths.chroot.clone(), paths.tap.clone()])
+    }
+}
+
+priv fn trim_reason(text: str) -> str {
+    if text.len() > 200 { return text[0..200] }
+    if text.is_empty() { return "no detail from the helper" }
+    text.clone()
+}

@@ -29,9 +29,20 @@ the VM lifecycle, and the agent-to-agent gateway.
   (rusqlite with the bundled amalgamation, candidate B1, approved
   2026-12-30). Its README carries the ABI, the build order, and the
   audit conditions for both halves.
-- `stubs.blood` — the model-call and VM boundaries. No real model router
-  or Firecracker integration yet; the stubs drive every state transition
-  the API and statuses depend on.
+- `stubs.blood` — the model-call boundary. No real model router yet;
+  the stub drives every model-call state transition the API and
+  statuses depend on.
+- `driver.blood` — the VM driver: the harness side of the Firecracker
+  VM layer (design section 04). In real mode (main sets it when
+  TERRARIUM_VM_ROOT is configured) it fills each VM's host paths,
+  asks the narrow host-side helper to perform the jailer's
+  privileged setup, configures and starts the VM over its API
+  socket, polls the boot to completion, tears VMs down on agent
+  deletion, and reconciles records against live processes at
+  startup. Its scripted mode reproduces the old VM stub's boot
+  outcomes for the engine tests and is never selected implicitly.
+  The guest channel (vsock, V2), snapshots and resume (V3), and
+  egress rules (V4) are later steps of the VM layer plan.
 - `migrations/0001_init.sql` — the canonical SQLite schema from
   `schema.md`, table for table.
 

@@ -1,11 +1,10 @@
 namespace harness
 
-// Stub boundaries. The model router and the Firecracker VM layer are real
-// systems owned by other build steps; here they are scripted stand-ins
-// behind small struct interfaces, so the core's rules (retry, streaming,
-// queueing, VM state transitions) are testable without them. Runtime
-// Engineer's layer replaces VmStub's behaviour; the router client replaces
-// ModelStub. Nothing in this file reaches outside the process.
+// Stub boundary. The model router is a real system owned by another
+// build step; here it is a scripted stand-in behind a small struct
+// interface, so the core's rules (retry, streaming, queueing) are
+// testable without it. The router client replaces ModelStub. The VM
+// layer's stand-in is gone: driver.blood holds the real driver.
 
 /// One scripted step of a model call's output.
 pub enum Step {
@@ -57,16 +56,6 @@ pub fn ModelStub.take(mut m: ModelStub) -> CallPlan {
     match try m.plans.remove(0) { .Ok(p) => p, .Err(_) => CallPlan.ok([]) }
 }
 
-/// The VM driver stand-in. boot_delay is in engine pump ticks (0 = the boot
-/// completes in the same step that starts it); fail_boot makes boots fail
-/// until cleared. The records and state machine are the core's (store.blood);
-/// this struct only decides outcomes, which is the part Firecracker owns.
-@derive(Copy)
-pub struct VmStub {
-    pub boot_delay: u64
-    pub fail_boot: bool
-}
-
-pub fn VmStub.new() -> VmStub {
-    VmStub { boot_delay: 0, fail_boot: false }
-}
+// The VM stub that used to stand here is replaced by the real driver
+// in driver.blood (VmDriver), which keeps a scripted mode for tests
+// behind the same boot-outcome seam.

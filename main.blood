@@ -16,8 +16,15 @@ namespace harness
 /// SQLite store file. The bridge creates its directory 0700 and the
 /// file 0600 and refuses wider permissions; a store that cannot open
 /// is a hard startup failure, never a fallback to memory.
+/// TERRARIUM_VM_ROOT, when set, turns the VM driver real: per-VM
+/// state lives under it, TERRARIUM_VM_HELPER (default
+/// "terrarium-vm-helper") names the narrow host-side helper for the
+/// jailer's privileged setup, and TERRARIUM_VM_IMAGE_DIR (default
+/// "<root>/image") holds the pinned standard image. Unset, the
+/// driver stays in its scripted mode and no VM work leaves the
+/// process; the startup line prints which mode is active either way.
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-  provide { harness.crypto.Bridge, harness.StoreBridge } {
+  provide { harness.crypto.Bridge, harness.StoreBridge, harness.HostBridge } {
     try {
         let port_text = std.sys.Env.var("PORT") ?? "8080"
         let port = (std.num.parse_u64(port_text) catch { _ => 8080 }).to_u16()
@@ -35,12 +42,22 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
         let core = Core.new(now_iso())
         core.db = open_db(db_path, now_iso())?
         reconcile_restart(mut core, now_iso())
+        let vm_root = std.sys.Env.var("TERRARIUM_VM_ROOT") ?? ""
+        let vm_note = if vm_root.is_empty() {
+            "vm driver scripted (TERRARIUM_VM_ROOT unset)"
+        } else {
+            let helper = std.sys.Env.var("TERRARIUM_VM_HELPER") ?? "terrarium-vm-helper"
+            let image_dir = std.sys.Env.var("TERRARIUM_VM_IMAGE_DIR") ?? "${vm_root}/image"
+            core.vm = VmDriver.real(vm_root.clone(), helper, image_dir)
+            driver_reconcile(mut core, now_iso())?
+            "vm driver real (root ${vm_root})"
+        }
         let seeded = !invite.is_empty()
         if seeded { seed_invite(mut core, invite, now_iso())? }
         persist_db(mut core.db)?
         startup_backup(mut core, db_path, now_iso())
         let invite_note = if seeded { "invite seeded from TERRARIUM_INVITE" } else { "no invite seeded, TERRARIUM_INVITE unset" }
-        std.sys.Stdio.write_out("terrarium harness on $bind_text:$port ($invite_note)\n")?
+        std.sys.Stdio.write_out("terrarium harness on $bind_text:$port ($invite_note; $vm_note)\n")?
         serve(mut core, bind_bits, port)?
         0
     } catch {

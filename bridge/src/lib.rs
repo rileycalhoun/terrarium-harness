@@ -1,6 +1,7 @@
 //! Terrarium harness crypto bridge.
 //!
-//! A small static library exposing five operations over a C ABI, called
+//! A small static library exposing the harness's crypto, store, and
+//! host operations over a C ABI, called
 //! from the Blood harness through Blood's FFI (`extern service`). The full
 //! design and audit trail live in `~/workspace/terrarium/
 //! rust-bridge-design.md` and `security-review-rust-bridge-2026-12-30.md`;
@@ -46,7 +47,10 @@ pub const TB_ERR_INTERNAL: i32 = -6;
 pub const TB_ERR_PERM: i32 = -7;
 pub const TB_ERR_CORRUPT: i32 = -8;
 
+mod host;
 mod store;
+
+pub use host::{TB_ERR_CONN, TB_ERR_IO};
 
 // Parameter ceilings (design item 3): rejected before computing, on the
 // hash and verify operations alike. Headroom above the RFC 9106 second

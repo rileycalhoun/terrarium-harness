@@ -315,9 +315,17 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
     .Pending
 }
 
-/// Poll an in-flight real boot. Running is Firecracker's own word
-/// from GET /vm; a socket that is not there yet is pending, not a
-/// failure.
+/// Poll an in-flight real boot. The poll asks GET /machine-config:
+/// the daemon serves that endpoint (read successfully through the
+/// alias in the proof's manual cycle), and its 200 after
+/// InstanceStart is what proves the daemon survived the start.
+/// The first version polled GET /vm, which this Firecracker build
+/// does not serve at all: it answers 400 "Invalid request method
+/// and/or path: GET vm." (the daemon's own bytes, read on the
+/// proof host), so every poll read as neither success nor failure
+/// and the boot deadline expired. A socket that is not there yet
+/// is pending, not a failure; a daemon that answers with an error
+/// status has failed the boot.
 pub enum BootPoll {
     Pending
     Running
@@ -325,12 +333,11 @@ pub enum BootPoll {
 }
 
 pub fn driver_poll_boot(socket_path: str) -> BootPoll needs { harness.HostBridge } {
-    let r = api_call(socket_path, "GET", "/vm", "")
+    let r = api_call(socket_path, "GET", "/machine-config", "")
     if r.status == TB_ERR_CONN { return .Pending }
     if r.status != TB_OK { return .Failed("firecracker api unreachable during boot") }
-    if r.http == 200 && r.body.contains("\"Running\"") { return .Running }
-    if r.http >= 500 { return .Failed("firecracker api error during boot: ${r.http}") }
-    .Pending
+    if r.http == 200 { return .Running }
+    .Failed("firecracker api error during boot: ${r.http}")
 }
 
 /// Tear a VM down through the helper (stop the process, remove the
@@ -360,8 +367,8 @@ pub fn driver_reconcile(mut core: Core, now: str) needs { harness.HostBridge, ha
         let .Some(vi) = vm_idx(core.db, agent_id.clone()) else { continue }
         if core.db.vms[vi].state != "running" { continue }
         let .Some(socket) = core.db.vms[vi].socket_path.clone() else { continue }
-        let r = api_call(socket, "GET", "/vm", "")
-        if r.status == TB_OK && r.http == 200 && r.body.contains("\"Running\"") { continue }
+        let r = api_call(socket, "GET", "/machine-config", "")
+        if r.status == TB_OK && r.http == 200 { continue }
         core.db.vms[vi].state = "failed"
         core.db.vms[vi].failure_reason = .Some("process gone at harness restart")
         core.db.vms[vi].updated_at = now.clone()

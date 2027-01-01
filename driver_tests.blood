@@ -15,6 +15,7 @@ test "vm paths are per-agent and rooted" {
     assert p.dir == "/vmroot/agent-1234567890abcdef"
     assert p.chroot == "/vmroot/agent-1234567890abcdef/firecracker/agent-1234567890abcdef/root"
     assert p.socket == "/vmroot/agent-1234567890abcdef/firecracker/agent-1234567890abcdef/root/firecracker.socket"
+    assert p.api_alias == "/var/lib/terrarium/api-socks/agent-1234567890.sock"
     assert p.tap == "tap-agent-12"
     assert p.workspace_disk == "/vmroot/agent-1234567890abcdef/workspace.ext4"
     assert p.root_disk == "/vmroot/agent-1234567890abcdef/firecracker/agent-1234567890abcdef/root/rootfs.ext4"

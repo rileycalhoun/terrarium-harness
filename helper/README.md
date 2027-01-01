@@ -44,10 +44,15 @@ API socket accepts a connection.
 
 ## What teardown does
 
-Stops the VM process (pid recorded by the jailer in the chroot),
-unmounts the workspace, deletes the tap, and removes the whole
-per-agent tree. It is idempotent: already-absent pieces are not
-an error.
+Stops the VM process (pid recorded by the jailer in the chroot;
+signalled only after the process verifies as this VM's
+firecracker: owned by the guest account, rooted exactly at this
+chroot, running the firecracker binary at that root, checked
+again before the SIGKILL), unmounts the workspace, deletes the
+tap, removes the API socket alias, and removes the whole
+per-agent tree. A live process rooted in the chroot that does
+not verify fails the teardown rather than losing its tree. It
+is idempotent: already-absent pieces are not an error.
 
 Exit codes: 0 success, 2 validation refusal, 1 operational
 failure with the reason on stderr.

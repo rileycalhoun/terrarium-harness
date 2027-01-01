@@ -107,7 +107,7 @@ Two std-only exports in `src/host.rs`, added for the VM layer
 
 | Export | Meaning | Statuses beyond the shared set |
 |---|---|---|
-| `tb_run_command` | run a host command (argument blob: u32 count, then per argument a u32 length and its UTF-8 bytes; the first argument is the program, executed directly, never through a shell) and capture its exit code or signal and its stdout/stderr, each reported with its true length under the usual buffer rules and a 1 MiB capture ceiling | -9 IO (including spawn failure), -3 ceiling |
+| `tb_run_command` | run a host command (argument blob: u32 count, then per argument a u32 length and its UTF-8 bytes; the first argument is the program, executed directly, never through a shell) and capture its exit code or signal and its stdout/stderr, each reported with its true length under the usual buffer rules and a 1 MiB capture ceiling; a `timeout_ms` bound kills the command past it (0 or an over-ceiling value means the bridge's 300-second ceiling) | -9 IO (including spawn failure), -3 ceiling, -11 timeout |
 | `tb_unix_http` | one HTTP request over a Unix domain socket (the Firecracker API shape): method, path, and body in; the HTTP status and the response body out under the usual buffer rules; 5-second IO timeouts; method and path are validated as single tokens so no second request can be smuggled into the head | -9 IO, -10 connection (nothing listening at the socket; polling callers read this as pending, not failure) |
 
 | Export | Meaning | Statuses beyond the shared set |

@@ -19,12 +19,17 @@ namespace harness
 // here; the core does not call them yet.
 
 extern service HostBridge {
-    fn run_command(args: [u8], mut code_out: [u8], mut stdout: [u8], mut stdout_written: [u64], mut stderr: [u8], mut stderr_written: [u64]) -> i32 = "tb_run_command"
+    fn run_command(args: [u8], mut code_out: [u8], mut stdout: [u8], mut stdout_written: [u64], mut stderr: [u8], mut stderr_written: [u64], timeout_ms: u64) -> i32 = "tb_run_command"
     fn unix_http(socket: [u8], method: [u8], path: [u8], body: [u8], mut status_out: [u8], mut out: [u8], mut out_written: [u64]) -> i32 = "tb_unix_http"
 }
 
 const TB_OK: i32 = 0
 const TB_ERR_CONN: i32 = -10
+const TB_ERR_TIMEOUT: i32 = -11
+/// The bound on one helper call. Setup does real work (the root
+/// copy), so the bound is generous; its purpose is that a wedged
+/// helper fails the boot instead of wedging the serial pump.
+const HELPER_TIMEOUT_MS: u64 = 120000
 /// How many pump polls a real boot gets before it is failed as timed
 /// out. A poll happens once per server pump; measured jailer boots on
 /// terrarium-01 are far inside this.
@@ -65,7 +70,7 @@ pub struct VmPaths {
     pub guest_cid: u64
 }
 
-pub fn vm_paths(driver: VmDriver, agent_id: str) -> VmPaths {
+pub fn vm_paths(driver: VmDriver, agent_id: str) -> VmPaths needs { harness.crypto.Bridge } {
     let dir = "${driver.vm_root}/${agent_id}"
     let chroot = "${dir}/chroot"
     VmPaths {
@@ -80,15 +85,35 @@ pub fn vm_paths(driver: VmDriver, agent_id: str) -> VmPaths {
     }
 }
 
-/// A stable vsock CID per agent (>= 3; 0, 1, 2 are reserved). A byte
-/// sum is enough at v1's handful of VMs; a collision would surface as
-/// a vsock configure failure at boot, not silent cross-talk, because
-/// Firecracker refuses a duplicate UDS binding per VM socket.
-pub fn guest_cid(agent_id: str) -> u64 {
-    let bytes = std.bytes.of_str(agent_id)
-    let sum: u64 = 0
-    for b in bytes { sum += b.to_u64() }
-    3 + (sum % 60000)
+/// A stable vsock CID per agent (>= 3; 0, 1, 2 are reserved),
+/// derived from the bridge's BLAKE3 of the agent ID, so the
+/// collision class of a weak checksum (an ID and its anagrams
+/// mapping together) does not exist here.
+pub fn guest_cid(agent_id: str) -> u64 needs { harness.crypto.Bridge } {
+    3 + (hash_prefix_u64(agent_id, 0) % 60000)
+}
+
+/// A per-agent guest MAC from the same hash, so no two VMs share
+/// one (on separate taps a shared MAC would be inert, but the
+/// driver derives per-agent values everywhere else too).
+pub fn guest_mac(agent_id: str) -> str needs { harness.crypto.Bridge } {
+    let h = harness.crypto.hash_hex(std.bytes.of_str(agent_id))
+    "aa:fc:00:00:${h[8..10]}:${h[10..12]}"
+}
+
+/// The first eight hex digits of the agent ID's BLAKE3 (offset by
+/// `skip` digits) as a number.
+priv fn hash_prefix_u64(agent_id: str, skip: u64) -> u64 needs { harness.crypto.Bridge } {
+    let h = std.bytes.of_str(harness.crypto.hash_hex(std.bytes.of_str(agent_id)))
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        let b = h[skip + i]
+        let digit = if b >= 48 && b <= 57 { b.to_u64() - 48 } else if b >= 97 && b <= 102 { b.to_u64() - 87 } else { 0 }
+        v = (v << 4) | digit
+        i += 1
+    }
+    v
 }
 
 /// Encode an argument list for the bridge's command runner: u32 LE
@@ -132,7 +157,7 @@ pub fn run_command(args: Vec<str>) -> CommandResult needs { harness.HostBridge }
     for _ in 0..65536 { err_buf.push(0) }
     let out_written: Vec<u64> = [0]
     let err_written: Vec<u64> = [0]
-    let status = HostBridge.run_command(blob.view_of(), mut code_out.view_of_mut(), mut out_buf.view_of_mut(), mut out_written.view_of_mut(), mut err_buf.view_of_mut(), mut err_written.view_of_mut())
+    let status = HostBridge.run_command(blob.view_of(), mut code_out.view_of_mut(), mut out_buf.view_of_mut(), mut out_written.view_of_mut(), mut err_buf.view_of_mut(), mut err_written.view_of_mut(), HELPER_TIMEOUT_MS)
     if status != TB_OK {
         return CommandResult { status: status, code: -1, signal: 0, stdout: "", stderr: "" }
     }
@@ -200,7 +225,7 @@ pub enum BootBegin {
 /// record's host paths, asks the helper to set the VM up, configures
 /// Firecracker over its API socket, starts the instance, and leaves
 /// the outcome to polling (driver_poll_boot).
-pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: str) -> BootBegin needs { harness.HostBridge } {
+pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: str) -> BootBegin needs { harness.HostBridge, harness.crypto.Bridge } {
     if !core.vm.real {
         if core.vm.boot_delay == 0 {
             if core.vm.fail_boot { return .Failed("boot failed") }
@@ -223,6 +248,9 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
     // workspace disk created and bind-mounted in, the tap device,
     // and the jailer launched so the API socket stands.
     let setup = run_command([driver.helper_path.clone(), "setup", agent_id.clone(), paths.chroot.clone(), paths.tap.clone(), driver.image_dir.clone(), paths.workspace_disk.clone(), paths.root_disk.clone()])
+    if setup.status == TB_ERR_TIMEOUT {
+        return .Failed("vm setup timed out")
+    }
     if setup.status != TB_OK || setup.code != 0 {
         return .Failed("vm setup failed: ${trim_reason(setup.stderr.clone())}")
     }
@@ -233,7 +261,7 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
         ("PUT", "/drives/rootfs", "{\"drive_id\":\"rootfs\",\"path_on_host\":\"/rootfs.ext4\",\"is_root_device\":true,\"is_read_only\":false}"),
         ("PUT", "/drives/workspace", "{\"drive_id\":\"workspace\",\"path_on_host\":\"/workspace.ext4\",\"is_root_device\":false,\"is_read_only\":false}"),
         ("PUT", "/machine-config", "{\"vcpu_count\":2,\"mem_size_mib\":2048}"),
-        ("PUT", "/network-interfaces/eth0", "{\"iface_id\":\"eth0\",\"host_dev_name\":\"${paths.tap}\",\"guest_mac\":\"AA:FC:00:00:00:01\"}"),
+        ("PUT", "/network-interfaces/eth0", "{\"iface_id\":\"eth0\",\"host_dev_name\":\"${paths.tap}\",\"guest_mac\":\"${guest_mac(agent_id.clone())}\"}"),
         ("PUT", "/vsock", "{\"guest_cid\":${paths.guest_cid},\"uds_path\":\"/vsock.sock\"}"),
         ("PUT", "/actions", "{\"action_type\":\"InstanceStart\"}"),
     ]

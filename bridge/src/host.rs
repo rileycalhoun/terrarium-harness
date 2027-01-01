@@ -26,6 +26,11 @@ pub const TB_ERR_IO: i32 = -9;
 /// (yet, or any more). Polling callers treat this as "pending", not as
 /// a failure.
 pub const TB_ERR_CONN: i32 = -10;
+/// The command ran past its time bound and was killed.
+pub const TB_ERR_TIMEOUT: i32 = -11;
+/// The bridge's own ceiling on a command's time bound (5 minutes);
+/// a caller asking for more gets this, and 0 asks for the ceiling.
+pub const MAX_TIMEOUT_MS: u64 = 300_000;
 
 const MAX_ARGS: usize = 64;
 const MAX_ARG_LEN: usize = 8192;
@@ -108,10 +113,13 @@ fn write_out(bytes: &[u8], total: usize, out_ptr: *mut u8, out_cap: usize, writt
 /// Run a host command and capture its output. The argument blob's
 /// first argument is the program. `code_out` receives two i64 values:
 /// the exit code (or -1 when the process died by signal) and the
-/// signal number (or 0).
+/// signal number (or 0). `timeout_ms` bounds the run: past it the
+/// command is killed and the status is `TB_ERR_TIMEOUT`; 0 (or a
+/// value past the bridge ceiling) means the ceiling.
 ///
 /// C ABI: `tb_run_command(args, args_len, code_out, stdout, stdout_cap,
-/// stdout_written, stderr, stderr_cap, stderr_written) -> status`
+/// stdout_written, stderr, stderr_cap, stderr_written, timeout_ms)
+/// -> status`
 #[no_mangle]
 pub extern "C" fn tb_run_command(
     args_ptr: *const u8,
@@ -126,6 +134,7 @@ pub extern "C" fn tb_run_command(
     stderr_cap: usize,
     stderr_written_ptr: *mut u64,
     _stderr_written_len: usize,
+    timeout_ms: u64,
 ) -> i32 {
     guard(|| {
         let Some(blob) = input(args_ptr, args_len) else {
@@ -148,9 +157,28 @@ pub extern "C" fn tb_run_command(
         };
         let out_thread = drain(child.stdout.take().expect("piped stdout"));
         let err_thread = drain(child.stderr.take().expect("piped stderr"));
-        let status = match child.wait() {
-            Ok(s) => s,
-            Err(_) => return TB_ERR_IO,
+        // A bounded wait: a wedged helper must fail, not wedge the
+        // caller (the harness's pump is serial). On expiry the child
+        // is killed and reaped, and the drains end with its pipes.
+        let bound = if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+            MAX_TIMEOUT_MS
+        } else {
+            timeout_ms
+        };
+        let deadline = std::time::Instant::now() + Duration::from_millis(bound);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return TB_ERR_TIMEOUT;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return TB_ERR_IO,
+            }
         };
         let (out_bytes, out_total) = out_thread.join().unwrap_or_default();
         let (err_bytes, err_total) = err_thread.join().unwrap_or_default();
@@ -323,6 +351,7 @@ mod tests {
             out_cap,
             &mut err_w,
             1,
+            0,
         );
         (
             status,
@@ -372,6 +401,7 @@ mod tests {
             4096,
             &mut err_w,
             1,
+            0,
         );
         assert_eq!(status, TB_ERR_BUFFER);
         assert!(out_w > 4);
@@ -400,6 +430,7 @@ mod tests {
             64,
             &mut err_w,
             1,
+            0,
         );
         assert_eq!(status, TB_ERR_INVALID);
         // Zero arguments.
@@ -417,8 +448,37 @@ mod tests {
             64,
             &mut err_w,
             1,
+            0,
         );
         assert_eq!(status, TB_ERR_INVALID);
+    }
+
+    #[test]
+    fn run_command_timeout_kills_and_reports() {
+        let blob = args_blob(&["/bin/sleep", "5"]);
+        let mut code_out = [0u8; 16];
+        let mut out = vec![0u8; 64];
+        let mut err = vec![0u8; 64];
+        let mut out_w: u64 = 0;
+        let mut err_w: u64 = 0;
+        let started = std::time::Instant::now();
+        let status = tb_run_command(
+            blob.as_ptr(),
+            blob.len(),
+            code_out.as_mut_ptr(),
+            code_out.len(),
+            out.as_mut_ptr(),
+            64,
+            &mut out_w,
+            1,
+            err.as_mut_ptr(),
+            64,
+            &mut err_w,
+            1,
+            100,
+        );
+        assert_eq!(status, TB_ERR_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     fn serve_once(path: &std::path::Path, response: &'static [u8]) {

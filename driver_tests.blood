@@ -9,6 +9,7 @@ namespace harness
 const DT0: str = "2026-12-31T10:00:00Z"
 
 test "vm paths are per-agent and rooted" {
+  provide { harness.crypto.Bridge } {
     let d = VmDriver.real("/vmroot", "terrarium-vm-helper", "/vmroot/image")
     let p = vm_paths(d, "agent-1234567890abcdef")
     assert p.dir == "/vmroot/agent-1234567890abcdef"
@@ -19,12 +20,18 @@ test "vm paths are per-agent and rooted" {
     assert p.root_disk == "/vmroot/agent-1234567890abcdef/chroot/rootfs.ext4"
     assert p.vsock_uds == "/vmroot/agent-1234567890abcdef/chroot/vsock.sock"
     assert p.guest_cid >= 3
+  }
 }
 
 test "guest cid is stable per agent" {
+  provide { harness.crypto.Bridge } {
     assert guest_cid("agent-1") == guest_cid("agent-1")
     assert guest_cid("agent-1") >= 3
     assert guest_cid("agent-1") < 60003
+    assert guest_mac("agent-1") == guest_mac("agent-1")
+    assert guest_mac("agent-1") != guest_mac("agent-2")
+    assert guest_mac("agent-1").starts_with("aa:fc:00:00:")
+  }
 }
 
 test "args encoding is count then length-prefixed" {

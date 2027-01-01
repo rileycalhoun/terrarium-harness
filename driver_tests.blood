@@ -13,12 +13,12 @@ test "vm paths are per-agent and rooted" {
     let d = VmDriver.real("/vmroot", "terrarium-vm-helper", "/vmroot/image")
     let p = vm_paths(d, "agent-1234567890abcdef")
     assert p.dir == "/vmroot/agent-1234567890abcdef"
-    assert p.chroot == "/vmroot/agent-1234567890abcdef/chroot"
-    assert p.socket == "/vmroot/agent-1234567890abcdef/chroot/firecracker.socket"
+    assert p.chroot == "/vmroot/agent-1234567890abcdef/firecracker/agent-1234567890abcdef/root"
+    assert p.socket == "/vmroot/agent-1234567890abcdef/firecracker/agent-1234567890abcdef/root/firecracker.socket"
     assert p.tap == "tap-agent-12"
     assert p.workspace_disk == "/vmroot/agent-1234567890abcdef/workspace.ext4"
-    assert p.root_disk == "/vmroot/agent-1234567890abcdef/chroot/rootfs.ext4"
-    assert p.vsock_uds == "/vmroot/agent-1234567890abcdef/chroot/vsock.sock"
+    assert p.root_disk == "/vmroot/agent-1234567890abcdef/firecracker/agent-1234567890abcdef/root/rootfs.ext4"
+    assert p.vsock_uds == "/vmroot/agent-1234567890abcdef/firecracker/agent-1234567890abcdef/root/vsock.sock"
     assert p.guest_cid >= 3
   }
 }

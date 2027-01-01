@@ -180,12 +180,29 @@ fn clear_write_dest(path: &Path) {
     }
 }
 
+/// After the caller gate has verified the real uid, take full
+/// root identity. Several host tools the helper must use check
+/// the caller's real uid as a matter of policy (util-linux mount
+/// refuses a caller whose real uid is not root, even with an
+/// effective uid of 0, which is how the first live setup failed),
+/// and a setuid-root process may set its real uid to 0. The gate
+/// runs first, on the real uid the process started with; nothing
+/// before this call acts with privilege beyond the effective
+/// uid the setuid bit already grants.
+fn become_root() {
+    let rc = unsafe { setuid(0) };
+    if rc != 0 || real_uid() != Some(0) {
+        fail(1, "could not take root identity for the host tools");
+    }
+}
+
 fn setup(args: &[String]) {
     if args.len() != 8 {
         fail(2, "setup takes agent_id, chroot, tap, image_dir, workspace_disk, root_disk");
     }
     let (agent_id, chroot, tap) = (&args[2], &args[3], &args[4]);
     let lay = gate(agent_id, chroot, tap);
+    become_root();
     if args[5] != IMAGE_DIR {
         fail(2, "image_dir argument does not match the layout");
     }
@@ -321,6 +338,7 @@ fn teardown(args: &[String]) {
     }
     let (agent_id, chroot, tap) = (&args[2], &args[3], &args[4]);
     let lay = gate(agent_id, chroot, tap);
+    become_root();
 
     // Stop the VM process: the jailer records its pid inside the
     // chroot root. That file is not trusted on its own: the chroot
@@ -436,6 +454,7 @@ fn is_vm_process(pid: i32, lay: &Layout, guest_uid: Option<u32>) -> bool {
 // declaration is the platform ABI, not a dependency.
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn setuid(uid: u32) -> i32;
 }
 
 unsafe fn libc_kill(pid: i32, sig: i32) {

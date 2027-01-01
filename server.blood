@@ -222,6 +222,16 @@ priv fn work_in_flight(core: Core) -> bool {
 pub fn serve(mut core: Core, bind_bits: u32, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge, harness.HostBridge } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind_bits), port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
+    // The non-blocking accept below requires the listener itself
+    // to be non-blocking first: that is the std recipe (the
+    // kqueue example sets it immediately after listen). The
+    // first version of the tick loop omitted it; one platform's
+    // runtime tolerated the omission and another's killed the
+    // process on the first connection, silently (the V1b proof's
+    // host runs, twice). Accepted sockets do not inherit the
+    // listener's non-blocking flag, so request reads stay
+    // blocking as before.
+    std.sys.Net.set_nonblocking(listener, true)?
     for _ in 0..std.u64.MAX {
         match (try std.sys.Net.accept_nonblocking(listener)) {
             .Ok(client) => handle_conn(mut core, move client),

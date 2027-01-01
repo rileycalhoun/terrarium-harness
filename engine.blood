@@ -128,6 +128,61 @@ priv fn coalesce(mut db: Db, run_id: str) {
     while i > 0 { i -= 1; if db.run_events[i].run_id == run_id { let _ = try db.run_events.remove(i) } }
 }
 
+/// Epoch seconds for one of our own timestamps (the RFC 3339
+/// shape now_iso writes: YYYY-MM-DDTHH:MM:SS with an optional
+/// fraction and a Z). Anything else returns None: the parser is
+/// deliberately strict about the one format this codebase
+/// produces, and a timestamp it cannot read leaves the derived
+/// value unset rather than guessed.
+/// Read n decimal digits at `from` in a timestamp's bytes.
+priv fn iso_num(b: Vec<u8>, from: u64, n: u64) -> Option<i64> {
+    let v: i64 = 0
+    for i in 0..n {
+        let c = b[from + i]
+        if c < 48 || c > 57 { return .None }
+        v = v * 10 + (c - 48).to_i64()
+    }
+    .Some(v)
+}
+
+pub fn iso_epoch_seconds(s: str) -> Option<f64> {
+    let b = std.bytes.of_str(s)
+    if b.len() < 20 { return .None }
+    if b[4] != 45 || b[7] != 45 || b[10] != 84 || b[13] != 58 || b[16] != 58 { return .None }
+    let year = iso_num(b, 0, 4)?
+    let month = iso_num(b, 5, 2)?
+    let day = iso_num(b, 8, 2)?
+    let hour = iso_num(b, 11, 2)?
+    let min = iso_num(b, 14, 2)?
+    let sec = iso_num(b, 17, 2)?
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59 { return .None }
+    // Days from civil (Hinnant's algorithm), so no calendar
+    // tables are needed and leap years are exact.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let whole = days * 86400 + hour * 3600 + min * 60 + sec
+    let frac: f64 = 0.0
+    if b.len() > 20 {
+        if b[19] != 46 { return .None }
+        let scale: f64 = 0.1
+        let i: u64 = 20
+        while i < b.len() - 1 {
+            let c = b[i]
+            if c < 48 || c > 57 { return .None }
+            frac += (c - 48).to_f64() * scale
+            scale *= 0.1
+            i += 1
+        }
+    }
+    if b[b.len() - 1] != 90 { return .None }
+    .Some(whole.to_f64() + frac)
+}
+
 /// Sum a run's model_call rows onto its record (section 30).
 priv fn rollup_run(mut db: Db, run_id: str) {
     let calls: u64 = 0
@@ -147,6 +202,17 @@ priv fn rollup_run(mut db: Db, run_id: str) {
     db.runs[ri].total_input_tokens = .Some(input)
     db.runs[ri].total_output_tokens = .Some(output)
     db.runs[ri].total_cache_read_tokens = .Some(cache)
+    // Wall time is the difference of the run's own recorded
+    // timestamps, so every finish path (including the restart
+    // reconcile, which sets ended_at before rolling up) gets
+    // the same value from the durable record alone. A run that
+    // never started, or a timestamp the strict parser cannot
+    // read, leaves it unset.
+    if db.runs[ri].started_at is .Some(started) && db.runs[ri].ended_at is .Some(ended) {
+        if iso_epoch_seconds(started) is .Some(a) && iso_epoch_seconds(ended) is .Some(b) {
+            if b >= a { db.runs[ri].wall_seconds = .Some(b - a) }
+        }
+    }
 }
 
 /// Record one model call (section 30). A failed call and its retry are two

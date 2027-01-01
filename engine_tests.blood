@@ -233,3 +233,33 @@ test "coalesced replay rebuilds the stream from the record" {
         let _ = run_id
     }
 }
+
+test "iso timestamps parse to epoch seconds, strictly" {
+    assert iso_epoch_seconds("1970-01-01T00:00:00Z") == .Some(0.0)
+    assert iso_epoch_seconds("2027-01-01T03:49:55Z") == .Some(1798775395.0)
+    assert iso_epoch_seconds("2027-01-01T03:49:55.5Z") == .Some(1798775395.5)
+    // Leap day: 2024 is a leap year, and the day count is exact.
+    assert iso_epoch_seconds("2024-02-29T12:00:00Z") == .Some(1709208000.0)
+    // Anything outside the one shape now_iso writes is unread.
+    assert iso_epoch_seconds("2027-01-01 03:49:55Z") == .None
+    assert iso_epoch_seconds("2027-13-01T00:00:00Z") == .None
+    assert iso_epoch_seconds("2027-01-01T03:49:55+01:00") == .None
+    assert iso_epoch_seconds("") == .None
+}
+
+test "a finished run records its wall seconds from its own timestamps" {
+    provide { harness.crypto.Bridge, harness.HostBridge } {
+        let core = Core.new(ET0)
+        let acct = emk_account(mut core, "w@example.com")?
+        let (agent, _) = hire_agent(mut core, acct, "wisp", "helper", ET0)?
+        core.model.push(CallPlan.ok([.Delta("hi")]))
+        let _ = send_user_message(mut core, agent.clone(), "go", "k1", ET0)?
+        epump_n(mut core, 6)?
+        let run = erun_of(core, agent.clone())
+        assert run.state == "completed"
+        // Every test timestamp is ET0, so the recorded wall time
+        // is exactly zero: the point is that the field is filled
+        // from the run's started_at and ended_at, not left unset.
+        assert run.wall_seconds == .Some(0.0)
+    }
+}

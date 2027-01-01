@@ -302,6 +302,25 @@ fn setup(args: &[String]) {
     // in the tree changes hands.
     {
         use std::os::unix::fs::{chown, PermissionsExt};
+        // The VM root itself is the first directory on the
+        // socket's path; it was operator-created in the guest
+        // account's group, which the caller cannot traverse, so
+        // the harness's own first configuration call failed on
+        // exactly this in the proof's harness-driven pass (the
+        // helper's root wait and a root curl both passed, which
+        // is why the manual cycle never saw it). Grant the same
+        // traverse-only access here, after the same real-
+        // directory verification.
+        match fs::symlink_metadata(VM_ROOT) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            _ => fail(1, "the VM root is not a real directory; refusing to proceed"),
+        }
+        if let Err(e) = chown(VM_ROOT, None, Some(lay.caller_gid)) {
+            fail(1, &format!("cannot grant traversal on {VM_ROOT}: {e}"));
+        }
+        if let Err(e) = fs::set_permissions(VM_ROOT, fs::Permissions::from_mode(0o710)) {
+            fail(1, &format!("cannot set traversal mode on {VM_ROOT}: {e}"));
+        }
         let jailer_dir = lay.dir.join("firecracker").join(agent_id);
         for d in [&lay.dir, &lay.dir.join("firecracker"), &jailer_dir, &lay.chroot] {
             if let Err(e) = chown(d, None, Some(lay.caller_gid)) {

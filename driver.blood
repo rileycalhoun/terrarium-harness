@@ -305,7 +305,7 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
     for (method, path, body) in steps {
         let r = api_call(paths.api_alias.clone(), method, path, body)
         if r.status != TB_OK {
-            return .Failed("firecracker config failed at ${path}")
+            return .Failed("firecracker config failed at ${path} (bridge status ${r.status})")
         }
         if r.http >= 300 {
             return .Failed("firecracker config rejected at ${path}: ${r.http}")

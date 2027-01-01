@@ -267,11 +267,24 @@ pub extern "C" fn tb_unix_http(
         if stream.write_all(head.as_bytes()).is_err() || stream.write_all(body).is_err() {
             return TB_ERR_IO;
         }
-        let mut raw = Vec::new();
+        // Read the response by its own framing, not by
+        // connection close: Firecracker's API server keeps the
+        // connection alive even when asked to close, so a
+        // read-to-EOF loop blocked until the read timeout on the
+        // proof's 204 No Content and reported TB_ERR_IO for a
+        // call the daemon had executed successfully. Read the
+        // head, then exactly the body the framing declares: none
+        // for 1xx, 204, and 304; the declared length for
+        // content-length; chunk-decoded for chunked; to EOF only
+        // when no framing is declared.
+        let mut raw: Vec<u8> = Vec::new();
         let mut buf = [0u8; 8192];
-        loop {
+        let head_end = loop {
+            if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
             match stream.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => return TB_ERR_IO,
                 Ok(n) => {
                     if raw.len() + n > MAX_CAPTURE + 65536 {
                         return TB_ERR_CEILING;
@@ -279,6 +292,147 @@ pub extern "C" fn tb_unix_http(
                     raw.extend_from_slice(&buf[..n]);
                 }
                 Err(_) => return TB_ERR_IO,
+            }
+        };
+        let head_owned = match std::str::from_utf8(&raw[..head_end - 4]) {
+            Ok(t) => t.to_string(),
+            Err(_) => return TB_ERR_INTERNAL,
+        };
+        let mut status: Option<i64> = None;
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for (i, line) in head_owned.split("\r\n").enumerate() {
+            if i == 0 {
+                let mut parts = line.splitn(3, ' ');
+                let _http = parts.next();
+                status = parts.next().and_then(|p| p.parse::<i64>().ok());
+            } else {
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_length = v.trim().parse::<usize>().ok();
+                }
+                if let Some(v) = lower.strip_prefix("transfer-encoding:") {
+                    if v.contains("chunked") {
+                        chunked = true;
+                    }
+                }
+            }
+        }
+        let Some(status) = status else {
+            return TB_ERR_INTERNAL;
+        };
+        let no_body = (100..200).contains(&status) || status == 204 || status == 304;
+        if no_body {
+            raw.truncate(head_end);
+        } else if chunked {
+            let mut decoded: Vec<u8> = Vec::new();
+            let mut pos = head_end;
+            let mut failed = false;
+            'chunks: loop {
+                let line_end = loop {
+                    if let Some(p) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                        break pos + p;
+                    }
+                    match stream.read(&mut buf) {
+                        Ok(0) => {
+                            failed = true;
+                            break 'chunks;
+                        }
+                        Ok(n) => {
+                            if raw.len() + n > MAX_CAPTURE + 65536 {
+                                return TB_ERR_CEILING;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                        }
+                        Err(_) => return TB_ERR_IO,
+                    }
+                };
+                let size_text = match std::str::from_utf8(&raw[pos..line_end]) {
+                    Ok(t) => t.trim().split(';').next().unwrap_or("").to_string(),
+                    Err(_) => return TB_ERR_INTERNAL,
+                };
+                let Ok(size) = usize::from_str_radix(&size_text, 16) else {
+                    return TB_ERR_INTERNAL;
+                };
+                pos = line_end + 2;
+                if size == 0 {
+                    loop {
+                        if raw.len() >= pos + 2 && &raw[pos..pos + 2] == b"\r\n" {
+                            break;
+                        }
+                        if let Some(p) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                            if p > 0 {
+                                pos += p + 2;
+                                continue;
+                            }
+                        }
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                failed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                if raw.len() + n > MAX_CAPTURE + 65536 {
+                                    return TB_ERR_CEILING;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                            }
+                            Err(_) => return TB_ERR_IO,
+                        }
+                    }
+                    break 'chunks;
+                }
+                while raw.len() < pos + size + 2 && !failed {
+                    match stream.read(&mut buf) {
+                        Ok(0) => {
+                            failed = true;
+                        }
+                        Ok(n) => {
+                            if raw.len() + n > MAX_CAPTURE + 65536 {
+                                return TB_ERR_CEILING;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                        }
+                        Err(_) => return TB_ERR_IO,
+                    }
+                }
+                if failed {
+                    break 'chunks;
+                }
+                decoded.extend_from_slice(&raw[pos..pos + size]);
+                pos += size + 2;
+            }
+            if failed {
+                return TB_ERR_IO;
+            }
+            raw.truncate(head_end);
+            raw.extend_from_slice(&decoded);
+        } else if let Some(n) = content_length {
+            while raw.len() - head_end < n {
+                match stream.read(&mut buf) {
+                    Ok(0) => return TB_ERR_IO,
+                    Ok(m) => {
+                        if raw.len() + m > MAX_CAPTURE + 65536 {
+                            return TB_ERR_CEILING;
+                        }
+                        raw.extend_from_slice(&buf[..m]);
+                    }
+                    Err(_) => return TB_ERR_IO,
+                }
+            }
+            raw.truncate(head_end + n);
+        } else {
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(m) => {
+                        if raw.len() + m > MAX_CAPTURE + 65536 {
+                            return TB_ERR_CEILING;
+                        }
+                        raw.extend_from_slice(&buf[..m]);
+                    }
+                    Err(_) => return TB_ERR_IO,
+                }
             }
         }
         // Split status line, headers, body.
@@ -585,6 +739,97 @@ mod tests {
         );
         assert_eq!(status, TB_OK);
         assert_eq!(i64::from_le_bytes(status_out), 204);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unix_http_no_content_on_kept_alive_connection() {
+        // Firecracker's shape: a 204 with no body on a
+        // connection the server keeps alive. The bridge must
+        // finish from the framing, not wait for a close that
+        // is not coming (the read-to-EOF loop turned this into
+        // TB_ERR_IO after the read timeout in the V1b proof).
+        let dir = std::env::temp_dir().join(format!("tb-test-204-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind test socket");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+                .expect("write response");
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        });
+        let mut status_out = [0u8; 8];
+        let mut out = vec![0u8; 4096];
+        let mut out_w: u64 = 0;
+        let started = std::time::Instant::now();
+        let status = tb_unix_http(
+            sock.to_str().unwrap().as_ptr(),
+            sock.to_str().unwrap().len(),
+            b"PUT".as_ptr(),
+            3,
+            b"/boot-source".as_ptr(),
+            12,
+            b"{}".as_ptr(),
+            2,
+            status_out.as_mut_ptr(),
+            status_out.len(),
+            out.as_mut_ptr(),
+            4096,
+            &mut out_w,
+            1,
+        );
+        assert_eq!(status, TB_OK);
+        assert_eq!(i64::from_le_bytes(status_out), 204);
+        assert_eq!(out_w, 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "must not wait for close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unix_http_body_on_kept_alive_connection() {
+        // The same keep-alive shape with a declared body: the
+        // bridge returns once the body is complete.
+        let dir = std::env::temp_dir().join(format!("tb-test-200-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind test socket");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 15\r\n\r\n{\"state\":\"Run\"}")
+                .expect("write response");
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        });
+        let mut status_out = [0u8; 8];
+        let mut out = vec![0u8; 4096];
+        let mut out_w: u64 = 0;
+        let status = tb_unix_http(
+            sock.to_str().unwrap().as_ptr(),
+            sock.to_str().unwrap().len(),
+            b"GET".as_ptr(),
+            3,
+            b"/vm".as_ptr(),
+            3,
+            b"".as_ptr(),
+            0,
+            status_out.as_mut_ptr(),
+            status_out.len(),
+            out.as_mut_ptr(),
+            4096,
+            &mut out_w,
+            1,
+        );
+        assert_eq!(status, TB_OK);
+        assert_eq!(i64::from_le_bytes(status_out), 200);
+        assert_eq!(&out[..out_w as usize], b"{\"state\":\"Run\"}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

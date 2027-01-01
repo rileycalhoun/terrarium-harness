@@ -46,9 +46,10 @@ API socket accepts a connection.
 
 Stops the VM process (pid recorded by the jailer in the chroot;
 signalled only after the process verifies as this VM's
-firecracker: owned by the guest account, rooted exactly at this
-chroot, running the firecracker binary at that root, checked
-again before the SIGKILL), unmounts the workspace, deletes the
+firecracker: owned by the guest account, rooted at this chroot
+(compared as the directory object, by device and inode, not by
+path string), running the firecracker binary at that root,
+checked again before the SIGKILL), unmounts the workspace, deletes the
 tap, removes the API socket alias, and removes the whole
 per-agent tree. A live process rooted in the chroot that does
 not verify fails the teardown rather than losing its tree. It

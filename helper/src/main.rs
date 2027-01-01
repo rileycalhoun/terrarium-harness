@@ -532,18 +532,31 @@ fn chown_tree(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
 /// path and could never match its own daemon: the third proof
 /// run's teardown refused to signal a pid that was in fact this
 /// VM's firecracker. Identity is the three facts together: the
-/// guest account owns the process, its root directory is exactly
-/// this agent's chroot, and its executable is the firecracker
-/// binary at that root.
-fn identity_matches(uid_ok: bool, root: &Path, exe: &str, chroot: &Path) -> bool {
-    uid_ok && root == chroot && (exe == "/firecracker" || exe == "/firecracker (deleted)")
+/// guest account owns the process, its root directory is this
+/// agent's chroot, and its executable is the firecracker binary
+/// at that root.
+fn identity_matches(uid_ok: bool, root_ok: bool, exe: &str) -> bool {
+    uid_ok && root_ok && (exe == "/firecracker" || exe == "/firecracker (deleted)")
+}
+
+/// Whether two paths name the same directory object, by device
+/// and inode. The root comparison uses this rather than path
+/// strings: the canonical path of the jailed daemon's root, as
+/// reconstructed in the helper's namespace, does not equal the
+/// helper's computed chroot path on the proof host (the fourth
+/// proof run: both the identity check and the rooted guard came
+/// out false for the genuine daemon), while the directory
+/// object is the same whatever namespace it is viewed from.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    ma.dev() == mb.dev() && ma.ino() == mb.ino()
 }
 
 fn rooted_in_chroot(pid: i32, lay: &Layout) -> bool {
-    let Ok(root) = fs::canonicalize(format!("/proc/{pid}/root")) else {
-        return false;
-    };
-    root == lay.chroot
+    same_dir(Path::new(&format!("/proc/{pid}/root")), &lay.chroot)
 }
 
 /// Verify that a pid is this VM's firecracker process, per
@@ -554,17 +567,13 @@ fn is_vm_process(pid: i32, lay: &Layout, guest_uid: Option<u32>) -> bool {
     let Ok(meta) = fs::metadata(&proc_dir) else {
         return false;
     };
-    let Ok(root) = fs::canonicalize(format!("{proc_dir}/root")) else {
-        return false;
-    };
     let Ok(exe) = fs::read_link(format!("{proc_dir}/exe")) else {
         return false;
     };
     identity_matches(
         guest_uid == Some(meta.uid()),
-        &root,
+        rooted_in_chroot(pid, lay),
         &exe.to_string_lossy(),
-        &lay.chroot,
     )
 }
 
@@ -666,14 +675,26 @@ mod tests {
 
     #[test]
     fn identity_matching() {
-        let chroot = Path::new("/vms/abc/firecracker/abc/root");
-        assert!(identity_matches(true, chroot, "/firecracker", chroot));
-        assert!(identity_matches(true, chroot, "/firecracker (deleted)", chroot));
-        assert!(!identity_matches(false, chroot, "/firecracker", chroot));
-        assert!(!identity_matches(true, Path::new("/vms/other/firecracker/other/root"), "/firecracker", chroot));
-        assert!(!identity_matches(true, chroot, "/usr/bin/firecracker", chroot));
+        assert!(identity_matches(true, true, "/firecracker"));
+        assert!(identity_matches(true, true, "/firecracker (deleted)"));
+        assert!(!identity_matches(false, true, "/firecracker"));
+        assert!(!identity_matches(true, false, "/firecracker"));
+        assert!(!identity_matches(true, true, "/usr/bin/firecracker"));
         // The pre-fix comparison: the host-side path never matches.
-        assert!(!identity_matches(true, chroot, "/vms/abc/firecracker/abc/root/firecracker", chroot));
+        assert!(!identity_matches(true, true, "/vms/abc/firecracker/abc/root/firecracker"));
+    }
+
+    #[test]
+    fn same_dir_compares_objects_not_paths() {
+        let base = std::env::temp_dir().join(format!("tb-helper-dir-{}", std::process::id()));
+        let a = base.join("a");
+        let b = base.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        assert!(same_dir(&a, &a));
+        assert!(!same_dir(&a, &b));
+        assert!(!same_dir(&a, &base.join("missing")));
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

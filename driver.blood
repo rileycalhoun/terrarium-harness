@@ -368,20 +368,39 @@ pub fn driver_reconcile(mut core: Core, now: str) needs { harness.HostBridge, ha
         vm_event(mut core.db, agent_id.clone(), "failed", .Some("process gone at harness restart"), now.clone())?
     }
     // Orphan directories: a directory under the VM root whose name is
-    // no VM record's agent.
+    // no VM record's agent. The decision is a pure function so the
+    // skip behaviour is testable without a filesystem (the listing
+    // and the helper are different worlds in tests: the listing is
+    // Blood-side, the helper a native call).
     let entries = match (try std.sys.Fs.list(core.vm.vm_root.clone())) { .Ok(es) => es, .Err(_) => return }
+    let listing: Vec<(str, bool)> = []
     for e in entries {
-        let is_dir = match e.kind { .Dir => true, _ => false }
-        if !is_dir { continue }
-        let name = e.name.clone()
-        // Only server-minted agent IDs (32 hex characters) are
-        // candidates for teardown; anything else under the VM root
-        // is not the driver's to tear down.
-        if !is_agent_id(name.clone()) { continue }
-        if vm_idx(core.db, name.clone()) is .Some(_) { continue }
-        let paths = vm_paths(core.vm.clone(), name.clone())
-        let _ = run_command([core.vm.helper_path.clone(), "teardown", name, paths.chroot.clone(), paths.tap.clone()])
+        listing.push((e.name.clone(), match e.kind { .Dir => true, _ => false }))
     }
+    for name in orphan_teardowns(listing, agent_ids) {
+        let paths = vm_paths(core.vm.clone(), name.clone())
+        let _ = run_command([core.vm.helper_path.clone(), "teardown", name.clone(), paths.chroot.clone(), paths.tap.clone()])
+    }
+}
+
+/// The orphan-teardown decision: from a VM-root listing (name,
+/// is-directory) and the agent IDs that have VM records, the
+/// names to hand to the helper for teardown. Only directories
+/// named as server-minted agent IDs (32 hex characters) with no
+/// record qualify; anything else under the VM root (the image
+/// directory, a staging folder, a plain file) is not the
+/// driver's to tear down.
+pub fn orphan_teardowns(listing: Vec<(str, bool)>, known: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, is_dir) in listing {
+        if !is_dir { continue }
+        if !is_agent_id(name.clone()) { continue }
+        let recorded = false
+        for k in known { if k == name { recorded = true } }
+        if recorded { continue }
+        out.push(name.clone())
+    }
+    out
 }
 
 priv fn trim_reason(text: str) -> str {

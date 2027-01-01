@@ -68,6 +68,25 @@ test "real boot fails honestly when the helper refuses" {
     }
 }
 
+test "orphan teardowns take only unrecorded agent-id directories" {
+    provide { harness.crypto.Bridge, harness.HostBridge } {
+        let orphan = "0123456789abcdef0123456789abcdef"
+        let recorded = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let listing: Vec<(str, bool)> = [
+            (orphan.clone(), true),
+            (recorded.clone(), true),
+            ("image", true),
+            ("staging", true),
+            ("0123456789abcdef0123456789abcdeg", true),
+            ("fedcba9876543210fedcba9876543210", false),
+        ]
+        let out = orphan_teardowns(listing, [recorded.clone()])
+        assert out.len() == 1
+        assert out[0] == orphan
+        assert orphan_teardowns([], [recorded]).len() == 0
+    }
+}
+
 test "real boot fails honestly when the helper is missing" {
     provide { harness.crypto.Bridge, harness.HostBridge } {
         let core = Core.new(DT0)

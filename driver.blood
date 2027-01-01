@@ -151,10 +151,14 @@ pub fn run_command(args: Vec<str>) -> CommandResult needs { harness.HostBridge }
     let blob = encode_args(args)
     let code_out: Vec<u8> = []
     for _ in 0..16 { code_out.push(0) }
+    // Capture buffers at the bridge's 1 MiB ceiling: a helper that
+    // writes more than a smaller buffer would fail the call with a
+    // buffer error and lose its own error text, which is the text
+    // the boot failure reason is built from.
     let out_buf: Vec<u8> = []
-    for _ in 0..65536 { out_buf.push(0) }
+    for _ in 0..1048576 { out_buf.push(0) }
     let err_buf: Vec<u8> = []
-    for _ in 0..65536 { err_buf.push(0) }
+    for _ in 0..1048576 { err_buf.push(0) }
     let out_written: Vec<u64> = [0]
     let err_written: Vec<u64> = [0]
     let status = HostBridge.run_command(blob.view_of(), mut code_out.view_of_mut(), mut out_buf.view_of_mut(), mut out_written.view_of_mut(), mut err_buf.view_of_mut(), mut err_written.view_of_mut(), HELPER_TIMEOUT_MS)
@@ -167,8 +171,8 @@ pub fn run_command(args: Vec<str>) -> CommandResult needs { harness.HostBridge }
         status: status,
         code: code,
         signal: signal,
-        stdout: text_prefix(out_buf.view_of(), out_written[0], 65536),
-        stderr: text_prefix(err_buf.view_of(), err_written[0], 65536),
+        stdout: text_prefix(out_buf.view_of(), out_written[0], 1048576),
+        stderr: text_prefix(err_buf.view_of(), err_written[0], 1048576),
     }
 }
 
@@ -246,7 +250,13 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
     // The helper performs the privileged setup: the VM's directory
     // and chroot, the root copy and kernel placed inside it, the
     // workspace disk created and bind-mounted in, the tap device,
-    // and the jailer launched so the API socket stands.
+    // and the jailer launched so the API socket stands. The
+    // helper's contract is that a successful setup returns only
+    // once that socket is accepting connections (the driver's first
+    // configuration call treats a missing socket as a failure,
+    // unlike boot polling, which treats it as pending), and that
+    // anything it launches does not inherit its output pipes, so
+    // the command's completion is the helper's own exit.
     let setup = run_command([driver.helper_path.clone(), "setup", agent_id.clone(), paths.chroot.clone(), paths.tap.clone(), driver.image_dir.clone(), paths.workspace_disk.clone(), paths.root_disk.clone()])
     if setup.status == TB_ERR_TIMEOUT {
         return .Failed("vm setup timed out")

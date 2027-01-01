@@ -46,6 +46,13 @@ const FIRECRACKER_SRC: &str = "/var/lib/phi-firecracker/bin/firecracker";
 const JAILER_BIN: &str = "/var/lib/phi-firecracker/bin/jailer";
 const KERNEL_NAME: &str = "vmlinux";
 const ROOTFS_TEMPLATE: &str = "rootfs-template.ext4";
+/// Directory holding the short alias symlink for each VM's API
+/// socket. The socket's real host path is 124 characters, over
+/// the 107 usable bytes of a Unix socket address, so no host-side
+/// connect to it can ever succeed (Firecracker binds the short
+/// in-chroot path and reports listening, which is exactly the
+/// third proof run's failure). The alias path is 50 characters.
+const API_SOCK_DIR: &str = "/var/lib/terrarium/api-socks";
 const IP_BIN: &str = "/usr/sbin/ip";
 const MOUNT_BIN: &str = "/usr/bin/mount";
 const UMOUNT_BIN: &str = "/usr/bin/umount";
@@ -101,9 +108,11 @@ struct Layout {
     root_disk: PathBuf,
     socket: PathBuf,
     jailer_log: PathBuf,
+    api_alias: PathBuf,
+    caller_gid: u32,
 }
 
-fn layout(agent_id: &str) -> Layout {
+fn layout(agent_id: &str, caller_gid: u32) -> Layout {
     let dir = Path::new(VM_ROOT).join(agent_id);
     let chroot = dir.join("firecracker").join(agent_id).join("root");
     Layout {
@@ -112,6 +121,8 @@ fn layout(agent_id: &str) -> Layout {
         root_disk: chroot.join("rootfs.ext4"),
         socket: chroot.join("firecracker.socket"),
         jailer_log: dir.join("jailer.log"),
+        api_alias: Path::new(API_SOCK_DIR).join(format!("{}.sock", &agent_id[..16])),
+        caller_gid,
         dir,
         chroot,
     }
@@ -121,7 +132,7 @@ fn layout(agent_id: &str) -> Layout {
 /// operations. Returns the layout on success; exits 2 on any
 /// refusal.
 fn gate(agent_id: &str, chroot: &str, tap: &str) -> Layout {
-    let Some((caller_uid, _)) = passwd_entry(CALLER_USER) else {
+    let Some((caller_uid, caller_gid)) = passwd_entry(CALLER_USER) else {
         fail(2, "caller account not found");
     };
     if real_uid() != Some(caller_uid) {
@@ -130,7 +141,7 @@ fn gate(agent_id: &str, chroot: &str, tap: &str) -> Layout {
     if !valid_agent_id(agent_id) {
         fail(2, "malformed agent id");
     }
-    let lay = layout(agent_id);
+    let lay = layout(agent_id, caller_gid);
     if Path::new(chroot) != lay.chroot.as_path() {
         fail(2, "chroot argument does not match the layout");
     }
@@ -227,6 +238,16 @@ fn setup(args: &[String]) {
         if let Err(e) = fs::create_dir_all(d) {
             fail(1, &format!("cannot create {}: {e}", d.display()));
         }
+        // The tree is guest-owned between runs, so a directory
+        // standing here could be a guest-planted symlink to a
+        // host directory; everything after this point writes or
+        // grants through these paths as root. Verify each is a
+        // real directory, in the helper's no-follow discipline,
+        // before any of that.
+        match fs::symlink_metadata(d) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            _ => fail(1, &format!("{} is not a real directory; refusing to proceed", d.display())),
+        }
     }
 
     // The firecracker binary copy inside the chroot (the jailer's
@@ -270,6 +291,39 @@ fn setup(args: &[String]) {
     // the guest account before launching anything.
     if let Err(e) = chown_tree(&lay.dir, guest_uid, guest_gid) {
         fail(1, &format!("cannot hand the VM tree to the guest account: {e}"));
+    }
+
+    // Reachability for the harness process, which runs as the
+    // service account and must connect to the API socket itself.
+    // The path directories get the caller's group with
+    // traverse-only access (no listing, no read), the alias
+    // directory the same group, and the socket file itself gets
+    // the group after the daemon creates it (below). Nothing else
+    // in the tree changes hands.
+    {
+        use std::os::unix::fs::{chown, PermissionsExt};
+        let jailer_dir = lay.dir.join("firecracker").join(agent_id);
+        for d in [&lay.dir, &lay.dir.join("firecracker"), &jailer_dir, &lay.chroot] {
+            if let Err(e) = chown(d, None, Some(lay.caller_gid)) {
+                fail(1, &format!("cannot grant traversal on {}: {e}", d.display()));
+            }
+            if let Err(e) = fs::set_permissions(d, fs::Permissions::from_mode(0o710)) {
+                fail(1, &format!("cannot set traversal mode on {}: {e}", d.display()));
+            }
+        }
+        if let Err(e) = fs::create_dir_all(API_SOCK_DIR) {
+            fail(1, &format!("cannot create {API_SOCK_DIR}: {e}"));
+        }
+        if let Err(e) = chown(API_SOCK_DIR, Some(0), Some(lay.caller_gid)) {
+            fail(1, &format!("cannot set ownership on {API_SOCK_DIR}: {e}"));
+        }
+        if let Err(e) = fs::set_permissions(API_SOCK_DIR, fs::Permissions::from_mode(0o750)) {
+            fail(1, &format!("cannot set mode on {API_SOCK_DIR}: {e}"));
+        }
+        clear_write_dest(&lay.api_alias);
+        if let Err(e) = std::os::unix::fs::symlink(&lay.socket, &lay.api_alias) {
+            fail(1, &format!("cannot create the API socket alias: {e}"));
+        }
     }
 
     // The tap device, owned by the guest account. No bridge, no
@@ -325,16 +379,34 @@ fn setup(args: &[String]) {
     }
 
     // The contract: setup returns only once the API socket is
-    // accepting connections.
+    // accepting connections. The loop breaks rather than
+    // returning: the socket grant below must run on the success
+    // path (an earlier version returned here and the grant was
+    // unreachable, which the security review caught).
     let deadline = Instant::now() + SOCKET_WAIT;
     loop {
-        if std::os::unix::net::UnixStream::connect(&lay.socket).is_ok() {
-            return;
+        if std::os::unix::net::UnixStream::connect(&lay.api_alias).is_ok() {
+            break;
         }
         if Instant::now() >= deadline {
             fail(1, "firecracker API socket did not start accepting in time");
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The daemon has created the socket file as the guest
+    // account; give the service account's group write access to
+    // it (a Unix connect needs write on the socket file), keeping
+    // the guest account as owner, so the harness process can use
+    // the alias itself after setup returns.
+    {
+        use std::os::unix::fs::{chown, PermissionsExt};
+        if let Err(e) = chown(&lay.socket, None, Some(lay.caller_gid)) {
+            fail(1, &format!("cannot grant the API socket to the caller group: {e}"));
+        }
+        if let Err(e) = fs::set_permissions(&lay.socket, fs::Permissions::from_mode(0o660)) {
+            fail(1, &format!("cannot set the API socket mode: {e}"));
+        }
     }
 }
 
@@ -358,6 +430,15 @@ fn teardown(args: &[String]) {
     let guest_uid = passwd_entry(GUEST_USER).map(|(u, _)| u);
     if let Ok(pid_text) = fs::read_to_string(lay.chroot.join("firecracker.pid")) {
         if let Ok(pid) = pid_text.trim().parse::<i32>() {
+            if pid > 1 && !is_vm_process(pid, &lay, guest_uid) && rooted_in_chroot(pid, &lay) {
+                // A live process is rooted in this chroot but
+                // does not verify as the VM process. Never remove
+                // a tree out from under a live process rooted in
+                // it; the third proof run's teardown did exactly
+                // that when the identity check misread its own
+                // daemon, and the orphan had to be killed by hand.
+                fail(1, "a live process is rooted in this chroot but is not verified as the VM process; tree not removed");
+            }
             if pid <= 1 || !is_vm_process(pid, &lay, guest_uid) {
                 eprintln!("terrarium-vm-helper: pid {pid} is not this VM's firecracker; not signalling it");
             } else {
@@ -403,6 +484,12 @@ fn teardown(args: &[String]) {
         .stdin(Stdio::null())
         .output();
 
+    // Remove the API socket alias (the link only; remove_file
+    // does not follow it).
+    if fs::symlink_metadata(&lay.api_alias).is_ok() {
+        let _ = fs::remove_file(&lay.api_alias);
+    }
+
     // Remove the whole per-agent tree. The path was recomputed
     // from the validated agent ID, so it cannot point outside the
     // VM root; and if the directory itself was replaced by a
@@ -438,22 +525,47 @@ fn chown_tree(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Verify that a pid is this VM's firecracker process: owned by
-/// the guest account, with the chroot's own firecracker copy as
-/// its executable.
+/// The pure identity predicate, separated for its tests. A
+/// chrooted process's executable link reads as the path inside
+/// its own root ("/firecracker"), never the host-side path, so
+/// the first version of this check compared against the host
+/// path and could never match its own daemon: the third proof
+/// run's teardown refused to signal a pid that was in fact this
+/// VM's firecracker. Identity is the three facts together: the
+/// guest account owns the process, its root directory is exactly
+/// this agent's chroot, and its executable is the firecracker
+/// binary at that root.
+fn identity_matches(uid_ok: bool, root: &Path, exe: &str, chroot: &Path) -> bool {
+    uid_ok && root == chroot && (exe == "/firecracker" || exe == "/firecracker (deleted)")
+}
+
+fn rooted_in_chroot(pid: i32, lay: &Layout) -> bool {
+    let Ok(root) = fs::canonicalize(format!("/proc/{pid}/root")) else {
+        return false;
+    };
+    root == lay.chroot
+}
+
+/// Verify that a pid is this VM's firecracker process, per
+/// identity_matches.
 fn is_vm_process(pid: i32, lay: &Layout, guest_uid: Option<u32>) -> bool {
     use std::os::unix::fs::MetadataExt;
     let proc_dir = format!("/proc/{pid}");
     let Ok(meta) = fs::metadata(&proc_dir) else {
         return false;
     };
-    if guest_uid != Some(meta.uid()) {
+    let Ok(root) = fs::canonicalize(format!("{proc_dir}/root")) else {
         return false;
-    }
+    };
     let Ok(exe) = fs::read_link(format!("{proc_dir}/exe")) else {
         return false;
     };
-    exe == lay.chroot.join("firecracker")
+    identity_matches(
+        guest_uid == Some(meta.uid()),
+        &root,
+        &exe.to_string_lossy(),
+        &lay.chroot,
+    )
 }
 
 // The one libc call the standard library does not expose; the
@@ -553,14 +665,28 @@ mod tests {
     }
 
     #[test]
+    fn identity_matching() {
+        let chroot = Path::new("/vms/abc/firecracker/abc/root");
+        assert!(identity_matches(true, chroot, "/firecracker", chroot));
+        assert!(identity_matches(true, chroot, "/firecracker (deleted)", chroot));
+        assert!(!identity_matches(false, chroot, "/firecracker", chroot));
+        assert!(!identity_matches(true, Path::new("/vms/other/firecracker/other/root"), "/firecracker", chroot));
+        assert!(!identity_matches(true, chroot, "/usr/bin/firecracker", chroot));
+        // The pre-fix comparison: the host-side path never matches.
+        assert!(!identity_matches(true, chroot, "/vms/abc/firecracker/abc/root/firecracker", chroot));
+    }
+
+    #[test]
     fn layout_is_derived_from_the_id() {
-        let lay = layout("0123456789abcdef0123456789abcdef");
+        let lay = layout("0123456789abcdef0123456789abcdef", 0);
         assert_eq!(lay.tap, "tap-01234567");
         assert_eq!(
             lay.chroot,
             Path::new("/var/lib/terrarium/vms/0123456789abcdef0123456789abcdef/firecracker/0123456789abcdef0123456789abcdef/root")
         );
         assert_eq!(lay.socket, lay.chroot.join("firecracker.socket"));
+        assert_eq!(lay.api_alias, Path::new("/var/lib/terrarium/api-socks/0123456789abcdef.sock"));
+        assert!(lay.api_alias.to_string_lossy().len() <= 107);
         assert_eq!(lay.root_disk, lay.chroot.join("rootfs.ext4"));
         assert_eq!(
             lay.workspace_disk,

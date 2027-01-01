@@ -63,6 +63,7 @@ pub struct VmPaths {
     pub dir: str
     pub chroot: str
     pub socket: str
+    pub api_alias: str
     pub tap: str
     pub workspace_disk: str
     pub root_disk: str
@@ -84,6 +85,15 @@ pub fn vm_paths(driver: VmDriver, agent_id: str) -> VmPaths needs { harness.cryp
         dir: dir.clone(),
         chroot: chroot.clone(),
         socket: "${chroot}/firecracker.socket",
+        // The socket's host path is 124 characters, over the 107
+        // usable bytes of a Unix socket address, so no host-side
+        // connect to it can ever succeed (the third V1b proof run:
+        // Firecracker bound the short in-chroot path, reported
+        // listening, and nothing outside could connect). The
+        // helper plants a short alias symlink in a fixed directory
+        // and grants the service account reachability; every API
+        // call goes through the alias.
+        api_alias: "/var/lib/terrarium/api-socks/${agent_id[0..16]}.sock",
         tap: "tap-${agent_id[0..8]}",
         workspace_disk: "${dir}/workspace.ext4",
         root_disk: "${chroot}/rootfs.ext4",
@@ -258,7 +268,7 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
     let driver = core.vm.clone()
     let paths = vm_paths(driver.clone(), agent_id.clone())
     let .Some(vi) = vm_idx(core.db, agent_id.clone()) else { return .Failed("vm record missing") }
-    core.db.vms[vi].socket_path = .Some(paths.socket.clone())
+    core.db.vms[vi].socket_path = .Some(paths.api_alias.clone())
     core.db.vms[vi].chroot_path = .Some(paths.chroot.clone())
     core.db.vms[vi].tap_name = .Some(paths.tap.clone())
     core.db.vms[vi].workspace_disk_path = .Some(paths.workspace_disk.clone())
@@ -293,7 +303,7 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
         ("PUT", "/actions", "{\"action_type\":\"InstanceStart\"}"),
     ]
     for (method, path, body) in steps {
-        let r = api_call(paths.socket.clone(), method, path, body)
+        let r = api_call(paths.api_alias.clone(), method, path, body)
         if r.status != TB_OK {
             return .Failed("firecracker config failed at ${path}")
         }
@@ -301,7 +311,7 @@ pub fn driver_begin_boot(mut core: Core, agent_id: str, from_state: str, now: st
             return .Failed("firecracker config rejected at ${path}: ${r.http}")
         }
     }
-    core.booting.insert(agent_id.clone(), BootRt { ticks_left: 0, will_fail: false, from_state: from_state.clone(), socket_path: paths.socket.clone(), polls_left: BOOT_POLLS })
+    core.booting.insert(agent_id.clone(), BootRt { ticks_left: 0, will_fail: false, from_state: from_state.clone(), socket_path: paths.api_alias.clone(), polls_left: BOOT_POLLS })
     .Pending
 }
 

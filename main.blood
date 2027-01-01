@@ -14,8 +14,10 @@ namespace harness
 /// fallback), and
 /// TERRARIUM_DB_PATH (default "data/harness.db"), the
 /// SQLite store file. The bridge creates its directory 0700 and the
-/// file 0600 and refuses wider permissions; a store that cannot open
-/// is a hard startup failure, never a fallback to memory.
+/// file 0600 and refuses wider permissions, so point the path into
+/// a directory that is 0700 or does not exist yet; a store that
+/// cannot open is a hard startup failure, never a fallback to
+/// memory, and the failure is printed before the exit.
 /// TERRARIUM_VM_ROOT, when set, turns the VM driver real: per-VM
 /// state lives under it, TERRARIUM_VM_HELPER (default
 /// "terrarium-vm-helper") names the narrow host-side helper for the
@@ -40,7 +42,19 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Std
         let invite = std.sys.Env.var("TERRARIUM_INVITE") ?? ""
         let db_path = std.sys.Env.var("TERRARIUM_DB_PATH") ?? "data/harness.db"
         let core = Core.new(now_iso())
-        core.db = open_db(db_path, now_iso())?
+        // A store that cannot open is a hard startup failure, and
+        // it must not be a silent one: the fifth V1b proof run's
+        // fresh instance exited 1 with no output at all because a
+        // hand-made scratch directory was mode 755 and the store
+        // refuses a directory wider than 0700 by design, leaving
+        // the operator nothing to work from. Name the checks.
+        match (try open_db(db_path, now_iso())) {
+            .Ok(d) => core.db = d,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("error: cannot open the store at $db_path: its directory must be mode 0700 (or not exist yet), the file 0600, and the database must pass its integrity check")
+                return 1
+            },
+        }
         reconcile_restart(mut core, now_iso())
         let vm_root = std.sys.Env.var("TERRARIUM_VM_ROOT") ?? ""
         let vm_note = if vm_root.is_empty() {

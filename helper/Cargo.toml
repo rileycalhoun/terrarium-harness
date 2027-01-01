@@ -1,0 +1,11 @@
+[package]
+name = "terrarium-vm-helper"
+version = "0.1.0"
+edition = "2021"
+
+# The helper is deliberately dependency-free: it runs setuid root,
+# so its whole dependency tree is the Rust standard library.
+[dependencies]
+
+[profile.release]
+panic = "unwind"

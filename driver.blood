@@ -72,7 +72,14 @@ pub struct VmPaths {
 
 pub fn vm_paths(driver: VmDriver, agent_id: str) -> VmPaths needs { harness.crypto.Bridge } {
     let dir = "${driver.vm_root}/${agent_id}"
-    let chroot = "${dir}/chroot"
+    // The jailer's own layout (measured on terrarium-01 in the
+    // runtime checklist run): with the chroot base at the agent's
+    // directory and the jailer id equal to the agent id, the
+    // chroot root is <base>/firecracker/<id>/root, with the API
+    // socket and the vsock UDS at that root. The helper builds
+    // exactly this tree; the driver derives it, never approximates
+    // it.
+    let chroot = "${dir}/firecracker/${agent_id}/root"
     VmPaths {
         dir: dir.clone(),
         chroot: chroot.clone(),
@@ -199,6 +206,16 @@ pub struct ApiResult {
     pub status: i32
     pub http: i64
     pub body: str
+}
+
+/// Server-minted agent IDs are 32 lowercase hex characters;
+/// anything else under the VM root is not the driver's business.
+priv fn is_agent_id(name: str) -> bool {
+    if name.len() != 32 { return false }
+    for b in std.bytes.of_str(name) {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
 }
 
 /// One Firecracker API call over its Unix socket.
@@ -347,6 +364,10 @@ pub fn driver_reconcile(mut core: Core, now: str) needs { harness.HostBridge, ha
         let is_dir = match e.kind { .Dir => true, _ => false }
         if !is_dir { continue }
         let name = e.name.clone()
+        // Only server-minted agent IDs (32 hex characters) are
+        // candidates for teardown; anything else under the VM root
+        // is not the driver's to tear down.
+        if !is_agent_id(name.clone()) { continue }
         if vm_idx(core.db, name.clone()) is .Some(_) { continue }
         let paths = vm_paths(core.vm.clone(), name.clone())
         let _ = run_command([core.vm.helper_path.clone(), "teardown", name, paths.chroot.clone(), paths.tap.clone()])

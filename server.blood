@@ -3,7 +3,8 @@ namespace harness
 // The HTTP transport: std.sys.Net only, one connection at a time, one
 // request per connection (the io example's recipe). It turns HTTP into
 // api.Request values and writes api.Response values back, pumps the
-// engine around each request so runs progress while clients poll, and
+// engine around each request and on a short timer while no client is
+// connected, so runs progress whether or not anyone is polling, and
 // holds the events endpoint open as a real SSE stream.
 //
 // shortcut: single-threaded; a held-open event stream blocks other
@@ -203,12 +204,43 @@ priv fn handle_conn(mut core: Core, move client: std.os.Fd) needs { std.sys.Net,
 /// time. main supplies the bits from TERRARIUM_BIND, defaulting to
 /// localhost; the Kane deployment sets Kane's tailnet address so the
 /// service answers only on the tailnet interface.
+/// Whether anything is in flight that a pump tick could advance:
+/// a boot in progress, a run queued or active, or a coalesce
+/// waiting to land. The serve loop persists after a tick only
+/// when this held before the tick's pump, so an idle process
+/// does not rescan the store on every tick, and the tick that
+/// finishes the last piece of work still persists it.
+priv fn work_in_flight(core: Core) -> bool {
+    if !core.booting.is_empty() { return true }
+    if !core.coalesce_soon.is_empty() { return true }
+    for r in core.db.runs {
+        if r.state == "queued" || r.state == "running" || r.state == "stopping" { return true }
+    }
+    false
+}
+
 pub fn serve(mut core: Core, bind_bits: u32, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, harness.crypto.Bridge, harness.StoreBridge, harness.HostBridge } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind_bits), port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     for _ in 0..std.u64.MAX {
-        let client = std.sys.Net.accept(listener)?
-        handle_conn(mut core, move client)
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(client) => handle_conn(mut core, move client),
+            .Err(_) => {
+                // No connection waiting. Advance the engine on
+                // this tick instead of sleeping in a blocking
+                // accept: work must progress while no client is
+                // talking. (The V1b proof's diagnostic watched a
+                // send sit untouched for 130 seconds of no
+                // traffic, then run all at once when the next
+                // request arrived; the blocking accept was the
+                // whole cause.)
+                let had_work = work_in_flight(core)
+                let _ = try pump(mut core, now_iso())
+                if had_work { let _ = commit_persist(mut core) }
+                maybe_backup(mut core, now_iso())
+                std.time.sleep(std.time.millis(200))
+            },
+        }
         // Fail loudly (Security Auditor medium finding, PR #4
         // review): three consecutive failed persists mean the store
         // cannot be made durable (full disk, I/O error), so the

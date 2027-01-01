@@ -322,7 +322,15 @@ fn setup(args: &[String]) {
             fail(1, &format!("cannot set traversal mode on {VM_ROOT}: {e}"));
         }
         let jailer_dir = lay.dir.join("firecracker").join(agent_id);
-        for d in [&lay.dir, &lay.dir.join("firecracker"), &jailer_dir, &lay.chroot] {
+        // The chroot root is deliberately not in this loop: the
+        // jailer resets that directory to the guest account at
+        // mode 700 as part of building the jail, which undid the
+        // pre-launch grant in the proof's harness-driven pass and
+        // left the harness unable to traverse to the socket (the
+        // helper's own root wait and a root curl both passed, so
+        // the manual cycle never saw it). It is granted after the
+        // daemon is up, beside the socket grant below.
+        for d in [&lay.dir, &lay.dir.join("firecracker"), &jailer_dir] {
             if let Err(e) = chown(d, None, Some(lay.caller_gid)) {
                 fail(1, &format!("cannot grant traversal on {}: {e}", d.display()));
             }
@@ -417,9 +425,17 @@ fn setup(args: &[String]) {
     // account; give the service account's group write access to
     // it (a Unix connect needs write on the socket file), keeping
     // the guest account as owner, so the harness process can use
-    // the alias itself after setup returns.
+    // the alias itself after setup returns. The chroot root gets
+    // its traversal grant here for the same reason: the jailer
+    // has finished resetting it by now, so the grant sticks.
     {
         use std::os::unix::fs::{chown, PermissionsExt};
+        if let Err(e) = chown(&lay.chroot, None, Some(lay.caller_gid)) {
+            fail(1, &format!("cannot grant traversal on the chroot root: {e}"));
+        }
+        if let Err(e) = fs::set_permissions(&lay.chroot, fs::Permissions::from_mode(0o710)) {
+            fail(1, "cannot set traversal mode on the chroot root");
+        }
         if let Err(e) = chown(&lay.socket, None, Some(lay.caller_gid)) {
             fail(1, &format!("cannot grant the API socket to the caller group: {e}"));
         }
